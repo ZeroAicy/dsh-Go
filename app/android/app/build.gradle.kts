@@ -163,6 +163,8 @@ android {
             if (hasWholeReleaseKey) signingConfig = signingConfigs.getByName("release")
         }
         release {
+            isMinifyEnabled = false
+            isShrinkResources = false
             // Use the release key when configured; local builds without key.properties fall back to debug.
             signingConfig = signingConfigs.getByName(if (keyProps.isEmpty) "debug" else "release")
             // Ours on top of Flutter's: phone control's privileged process and
@@ -188,6 +190,9 @@ configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.configu
 }
 
 dependencies {
+    // 
+    implementation("com.github.L-JINBIN:MTDataFilesProvider:1.0.0")
+    
     // MIT. 1.27.0 exactly: sherpa-onnx 1.13.4 (pubspec.yaml) links ORT 1.27.0's symbols.
     // 1.23.2 crashed on Snapdragon 8 Elite with Android 16 (SME, onnxruntime#27884).
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.27.0")
