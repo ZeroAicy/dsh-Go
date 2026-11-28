@@ -248,6 +248,45 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
     widget.onStop();
   }
 
+  // Android IMEs can send Shift in raw metaState while HardwareKeyboard loses
+  // it. Handle only that mismatch; all other shortcuts keep their normal path.
+  // ignore: deprecated_member_use
+  KeyEventResult _rawHardwareKey(FocusNode node, RawKeyEvent event) {
+    final data = event.data;
+    // ignore: deprecated_member_use
+    if (event is! RawKeyDownEvent || data is! RawKeyEventDataAndroid) return KeyEventResult.ignored;
+    // Read the event's modifiers, deliberately not HardwareKeyboard's state.
+    // ignore: deprecated_member_use
+    if (!data.isShiftPressed || HardwareKeyboard.instance.isShiftPressed) return KeyEventResult.ignored;
+    // ignore: deprecated_member_use
+    if (data.isControlPressed || data.isAltPressed || data.isMetaPressed) return KeyEventResult.ignored;
+    final composing = widget.controller.value.composing;
+    if (composing.isValid && !composing.isCollapsed) return KeyEventResult.ignored;
+    final key = data.logicalKey;
+    final Intent intent;
+    switch (key) {
+      case LogicalKeyboardKey.arrowLeft:
+      case LogicalKeyboardKey.arrowRight:
+        intent = ExtendSelectionByCharacterIntent(forward: key == LogicalKeyboardKey.arrowRight, collapseSelection: false);
+      case LogicalKeyboardKey.arrowUp:
+      case LogicalKeyboardKey.arrowDown:
+        intent = ExtendSelectionVerticallyToAdjacentLineIntent(
+          forward: key == LogicalKeyboardKey.arrowDown,
+          collapseSelection: false,
+        );
+      default:
+        return KeyEventResult.ignored;
+    }
+    // The editor's focus context is inside EditableText's Actions. The outer
+    // composer's context is above them and cannot invoke its selection actions.
+    final editorContext = FocusManager.instance.primaryFocus?.context;
+    if (editorContext == null) return KeyEventResult.ignored;
+    final handler = Actions.handler(editorContext, intent);
+    if (handler == null) return KeyEventResult.ignored;
+    handler();
+    return KeyEventResult.handled;
+  }
+
   /// Hardware keyboards: Ctrl/⌘+Enter sends; optionally plain Enter does too.
   /// Shift+Enter remains a new line. IME composition never sends.
   /// Two consecutive Esc presses within 500 ms stop the turn. The pair is
@@ -459,6 +498,8 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
               key: _fieldKey,
               canRequestFocus: false,
               skipTraversal: true,
+              // ignore: deprecated_member_use
+              onKey: _rawHardwareKey,
               onKeyEvent: _hardwareKey,
               onFocusChange: (hasFocus) {
                 if (!hasFocus) _lastEscape = null;
