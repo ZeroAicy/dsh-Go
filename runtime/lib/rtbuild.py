@@ -1759,6 +1759,8 @@ def launch_template():
         "-b", "/sys",
         "-b", "{ROOTFS}/var/lib/dsh-app/empty:/sys/fs/selinux",
         "-b", "{ROOTFS}/var/lib/dsh-app/shm:/dev/shm",
+        "-b", "/data",
+        "-b", "/linkerconfig",
         "-b", "/system",
         "-b", "/apex",
         "/usr/bin/env", "-i",

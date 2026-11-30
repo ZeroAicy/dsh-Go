@@ -15,7 +15,7 @@ class TawcrootLaunchTest {
         "/dev", "/dev/urandom:/dev/random", "/proc", "/proc/self/fd:/dev/fd",
         "/proc/self/fd/0:/dev/stdin", "/proc/self/fd/1:/dev/stdout", "/proc/self/fd/2:/dev/stderr",
         "/sys", "$root/var/lib/dsh-app/empty:/sys/fs/selinux",
-        "$root/var/lib/dsh-app/shm:/dev/shm", "/system", "/apex",
+        "$root/var/lib/dsh-app/shm:/dev/shm", "/data", "/linkerconfig", "/system", "/apex",
     )
     private val guest = listOf("/usr/bin/env", "-i", "HOME=/root", "EMPTY=", "TZ=Asia/Shanghai", "/bin/sh", "-c", command)
 
@@ -34,6 +34,7 @@ class TawcrootLaunchTest {
             "$native/libtawcroot.so", "-s", "-r", root,
             "-b", "$runtime/dev-view:/dev", "-b", "/proc:/proc", "-b", "/sys:/sys",
             "-b", "$root/var/lib/dsh-app/empty:/sys/fs/selinux", "-b", "$root/var/lib/dsh-app/shm:/dev/shm",
+            "-b", "/data:/data", "-b", "/linkerconfig:/linkerconfig",
             "-b", "/system:/system", "-b", "/apex:/apex", "--",
         ) + guest, plan.argv)
         assertEquals("$root/root", plan.cwd)

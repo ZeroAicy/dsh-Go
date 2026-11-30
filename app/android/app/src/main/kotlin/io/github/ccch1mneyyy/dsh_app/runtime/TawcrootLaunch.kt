@@ -71,6 +71,8 @@ object TawcrootLaunch {
             "/sys" to "/sys:/sys",
             "$rootfs/var/lib/dsh-app/empty:/sys/fs/selinux" to "$rootfs/var/lib/dsh-app/empty:/sys/fs/selinux",
             "$rootfs/var/lib/dsh-app/shm:/dev/shm" to "$rootfs/var/lib/dsh-app/shm:/dev/shm",
+            "/data" to "/data:/data",
+            "/linkerconfig" to "/linkerconfig:/linkerconfig",
             "/system" to "/system:/system",
             "/apex" to "/apex:/apex",
         )
