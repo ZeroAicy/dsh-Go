@@ -1,5 +1,24 @@
 part of 'companion_memory_store.dart';
 
+// The query already fixes phone conversation, character and immediate order.
+// Capture host identity in source IDs; a later extraction route proves none of
+// it. Use the same 30-minute recent-event window, measured between the sources.
+bool _sameScreenReplyContext(MemoryRow user, MemoryRow screen) {
+  String? host(String id, String prefix) {
+    final end = id.lastIndexOf(':');
+    return id.startsWith(prefix) && end >= prefix.length && end < id.length - 1
+        ? id.substring(prefix.length, end)
+        : null;
+  }
+
+  final userHost = host(user['id']! as String, 'user:');
+  final age = (user['said_at_utc']! as int) - (screen['said_at_utc']! as int);
+  return userHost != null &&
+      userHost == host(screen['id']! as String, 'screen:') &&
+      age >= 0 &&
+      age <= const Duration(minutes: 30).inMilliseconds;
+}
+
 extension CompanionMemoryMaintenanceStore on CompanionMemoryStore {
   /// A parent is an actual queue/day opportunity, not a fabricated user row.
   /// Its child contexts keep private roles separate and share one write budget.
@@ -112,10 +131,32 @@ extension CompanionMemoryMaintenanceStore on CompanionMemoryStore {
         // The prior reply is optional context, never an invented question.
         // Its whole body and actual display ticket must fit the same request.
         for (final user in batch.sources) {
-          if (user['character_id'] == null) continue;
+          if (user['role'] != 'user' || user['character_id'] == null) continue;
+          if (screenMemoryEnabled) {
+            final preceding = _db.select('''
+              SELECT m.*,e.reason AS extraction_reason FROM memory_messages m
+              JOIN memory_events e ON e.seq=m.event_seq
+              WHERE m.session_id=? AND m.character_id=? AND m.scope='real'
+                AND m.first_seq>? AND m.first_seq<? ORDER BY m.first_seq DESC LIMIT 1
+            ''', [user['session_id'], user['character_id'], meta['history_after_seq'], user['first_seq']]);
+            if (preceding.isNotEmpty &&
+                isCompanionScreenMemorySource(preceding.single) &&
+                _sameScreenReplyContext(user, preceding.single) &&
+                preceding.single['extraction_reason'] != 'screen_memory_disabled' &&
+                !sources.any((source) => source['id'] == preceding.single['id'])) {
+              final candidate = [...sources, Map<String, Object?>.from(preceding.single)]
+                ..sort((a, b) => (a['first_seq'] as int).compareTo(b['first_seq'] as int));
+              if (size(candidate, const []) <= memoryBatchInputTokens) {
+                sources
+                  ..clear()
+                  ..addAll(candidate);
+              }
+            }
+          }
           final prior = _db.select(
             '''
-            SELECT m.* FROM memory_affinity_presentations p JOIN memory_messages m ON m.id=p.assistant_source_id
+            SELECT m.*,e.reason AS extraction_reason FROM memory_affinity_presentations p
+            JOIN memory_messages m ON m.id=p.assistant_source_id JOIN memory_events e ON e.seq=m.event_seq
             WHERE p.character_id=? AND m.character_id=? AND m.session_id=?
               AND m.scope='real' AND m.role='assistant' AND m.first_seq>? AND m.first_seq<?
               AND p.presented_at_ms<=? ORDER BY m.first_seq DESC LIMIT 1
@@ -168,13 +209,14 @@ extension CompanionMemoryMaintenanceStore on CompanionMemoryStore {
         final end = today.millisecondsSinceEpoch;
         for (final row in _db.select(
           '''
-          SELECT * FROM memory_messages WHERE scope='real' AND first_seq>?
-            AND said_at_utc+offset_minutes*60000>=?
-            AND said_at_utc+offset_minutes*60000<? ORDER BY first_seq DESC
+          SELECT m.*,e.reason AS extraction_reason FROM memory_messages m
+          JOIN memory_events e ON e.seq=m.event_seq WHERE m.scope='real' AND m.first_seq>?
+            AND m.said_at_utc+m.offset_minutes*60000>=?
+            AND m.said_at_utc+m.offset_minutes*60000<? ORDER BY m.first_seq DESC
         ''',
           [meta['history_after_seq'], end - 86400000, end],
         )) {
-          if (row['role'] == 'assistant' && row['character_id'] == null) continue;
+          if (row['role'] == 'assistant' && row['character_id'] == null && !isCompanionScreenMemorySource(row)) continue;
           final candidate = [...sources, Map<String, Object?>.from(row)]
             ..sort((a, b) => (a['first_seq'] as int).compareTo(b['first_seq'] as int));
           if (size(candidate, const [], localDay: localDay, zoneId: 'offset:$offsetMinutes') <=
@@ -570,8 +612,6 @@ extension CompanionMemoryMaintenanceStore on CompanionMemoryStore {
         );
       }
       _advanceCursor();
-    } else if (claim['kind'] == 'extract' && _agentMaintenanceEffectPossible(turn)) {
-      _skipIncompleteAgentSources(claim, turn['character_id'] as String?);
     }
     final examined = successful || _agentMaintenanceEffectPossible(turn);
     if (turn['origin_kind'] == 'organize' && examined) {
@@ -623,6 +663,55 @@ extension CompanionMemoryMaintenanceStore on CompanionMemoryStore {
           )
           .isNotEmpty;
 
+  void _removeAgentScreenSources(Row claim, String? activeRole) {
+    final completed = _agentIds(claim['completed_scopes'] as String);
+    final screenIds = {
+      for (final row in _db.select(
+        '''
+        SELECT m.id,m.character_id FROM json_each(?) s JOIN memory_messages m ON m.id=s.key
+        WHERE m.role='assistant' AND substr(m.id,1,7)='screen:'
+      ''',
+        [claim['source_revisions']],
+      ))
+        // A completed role's identity is also its proof against older unserved
+        // parents. Shared completion does not complete another private role.
+        if (!completed.contains(row['character_id'] as String? ?? '')) row['id'],
+    };
+    final sources = _agentRevisions(claim['source_revisions'] as String)
+      ..removeWhere((id, _) => screenIds.contains(id));
+    final events = _agentRevisions(claim['event_sequences'] as String)..removeWhere((id, _) => screenIds.contains(id));
+    _db.execute('UPDATE memory_agent_maintenance_claims SET source_revisions=?,event_sequences=? WHERE id=?', [
+      _canonicalJson(sources),
+      _canonicalJson(events),
+      claim['id'],
+    ]);
+    final current = _agentClaim(claim['id'] as String);
+    final cards = jsonDecode(claim['scope_card_revisions'] as String) as Map<String, dynamic>;
+    final scopes = [
+      for (final role in (jsonDecode(claim['scope_characters'] as String) as List).cast<String?>())
+        if (role == activeRole ||
+            completed.contains(role ?? '') ||
+            _agentMaintenanceSources(current, role).isNotEmpty ||
+            (claim['kind'] == 'organize' &&
+                _db
+                    .select(
+                      '''
+                  SELECT 1 FROM json_each(?) r JOIN memory_cards c ON c.id=r.key AND c.row_rev=r.value
+                  WHERE c.character_id IS ? AND c.status!='withdrawn' AND c.maintenance_row_rev!=c.row_rev LIMIT 1
+                ''',
+                      [jsonEncode(cards[role ?? '']), role],
+                    )
+                    .isNotEmpty))
+          role,
+    ];
+    // Keep the same parent, completed roles, write budget and physical receipts.
+    // Only unserved screen-only scopes disappear; card-only organize still runs.
+    _db.execute('UPDATE memory_agent_maintenance_claims SET scope_characters=? WHERE id=?', [
+      jsonEncode(scopes),
+      claim['id'],
+    ]);
+  }
+
   void _markAgentOrganizeExamined(Row turn) {
     // Only this actually served scope, never the parent's unserved roles.
     // A later external edit remains unexamined even if the old request ends.
@@ -640,32 +729,9 @@ extension CompanionMemoryMaintenanceStore on CompanionMemoryStore {
     ]);
   }
 
-  void _skipIncompleteAgentSources(Row claim, String? characterId) {
-    final events = _agentRevisions(claim['event_sequences'] as String);
-    final revisions = _agentRevisions(claim['source_revisions'] as String);
-    for (final entry in events.entries) {
-      final current = _db.select(
-        '''
-        SELECT 1 FROM memory_messages WHERE id=? AND source_rev=? AND event_seq=?
-          AND character_id IS ? AND scope='real' AND role='user'
-      ''',
-        [entry.key, revisions[entry.key], entry.value, characterId],
-      );
-      if (current.isEmpty) continue;
-      _db.execute(
-        "UPDATE memory_events SET state='skipped',reason='maintenance_incomplete',batch_id=NULL "
-        "WHERE seq=? AND message_id=? AND source_rev=? AND state='pending'",
-        [entry.value, entry.key, revisions[entry.key]],
-      );
-    }
-    _advanceCursor();
-  }
-
   void _retireAgentMaintenanceOnOpen() {
     for (final turn in _db.select("SELECT * FROM memory_agent_turns WHERE origin_kind!='chat' AND closed=0")) {
-      if (turn['origin_kind'] == 'extract' && _agentMaintenanceEffectPossible(turn)) {
-        _skipIncompleteAgentSources(_agentClaim(turn['claim_id'] as String), turn['character_id'] as String?);
-      } else if (turn['origin_kind'] == 'organize' && _agentMaintenanceEffectPossible(turn)) {
+      if (turn['origin_kind'] == 'organize' && _agentMaintenanceEffectPossible(turn)) {
         _markAgentOrganizeExamined(turn);
       }
     }
@@ -732,13 +798,20 @@ extension CompanionMemoryMaintenanceStore on CompanionMemoryStore {
   List<MemoryRow> _agentMaintenanceSources(Row claim, String? characterId) {
     final captured = _agentRevisions(claim['source_revisions'] as String);
     final cutoff = archive['history_after_seq'] as int;
+    // Only the live extraction may finish retained pending originals. Old
+    // claims and optional/organize history still obey the model cutoff.
+    final pendingExtract = claim['kind'] == 'extract' && _agentParentCurrent(claim);
     final sources = <MemoryRow>[];
     for (final entry in captured.entries) {
-      final rows = _db.select('SELECT * FROM memory_messages WHERE id=? AND source_rev=? AND scope=? AND first_seq>?', [
+      final rows = _db.select('SELECT m.*,e.reason AS extraction_reason FROM memory_messages m '
+          'JOIN memory_events e ON e.seq=m.event_seq '
+          'WHERE m.id=? AND m.source_rev=? AND m.scope=? '
+          'AND (m.first_seq>? OR (?=1 AND e.state=\'pending\'))', [
         entry.key,
         entry.value,
         'real',
         cutoff,
+        pendingExtract ? 1 : 0,
       ]);
       if (rows.isNotEmpty) sources.add(Map<String, Object?>.from(rows.single));
     }
@@ -799,14 +872,19 @@ extension CompanionMemoryMaintenanceStore on CompanionMemoryStore {
     String? characterId,
     String kind, {
     String? localDay,
-  }) => [
-    for (final source in sources)
-      if (characterId == null
-          ? source['role'] == 'user' &&
-                (kind == 'organize' ? _agentSourceOnDay(source, localDay!) : source['character_id'] == null)
-          : source['character_id'] == characterId)
-        source,
-  ];
+  }) {
+    final screenEnabled = screenMemoryEnabled;
+    return [
+      for (final source in sources)
+        if ((!isCompanionScreenMemorySource(source) ||
+                (screenEnabled && source['extraction_reason'] != 'screen_memory_disabled')) &&
+            (characterId == null
+                ? (source['role'] == 'user' || isCompanionScreenMemorySource(source)) &&
+                      (kind == 'organize' ? _agentSourceOnDay(source, localDay!) : source['character_id'] == null)
+                : source['character_id'] == characterId))
+          source,
+    ];
+  }
 
   bool _agentSourceOnDay(MemoryRow source, String localDay) =>
       source['scope'] == 'real' &&

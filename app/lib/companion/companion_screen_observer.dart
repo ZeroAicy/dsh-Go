@@ -18,6 +18,8 @@ class CompanionScreenObserver {
     agent.onScreenCost = _costCallback;
     _routeCallback = _routeChanged;
     agent.onScreenRouteChanged = _routeCallback;
+    _cancelCallback = _retireSample;
+    agent.onScreenCancelled = _cancelCallback;
     state.addListener(_schedule);
   }
   final CompanionAgent agent;
@@ -28,18 +30,24 @@ class CompanionScreenObserver {
   late final void Function(String) _userCallback;
   late final void Function(String, int, double?) _costCallback;
   late final void Function() _routeCallback;
+  late final void Function() _cancelCallback;
   StreamSubscription<dynamic>? _subscription;
   Timer? _timer;
+
+  /// Publishes the state again when a 先别吵 runs out, for what shows "quiet until".
+  Timer? _muteEnd;
   bool _active = false;
   bool _disposed = false;
   bool _sampling = false;
   bool _validating = false;
   bool _reducedPower = false;
+  bool _inactive = false;
   int _generation = 0;
   String? _inFlightSample;
 
   void start() {
     if (_disposed || _active) return;
+    _inactive = false;
     _active = true;
     _subscription ??= _events.receiveBroadcastStream().listen(
       _acceptState,
@@ -71,10 +79,12 @@ class CompanionScreenObserver {
 
   /// Ticks only while watching is switched on: with it off (the default) the
   /// resident owner would otherwise wake every 2 s for nothing. A mute has no
-  /// native event when it ends, so ticks go on through it.
+  /// native event when it ends, so ticks go on through it. Native inactivity
+  /// also has no universal wake event; a slow text probe discovers recovery.
   void _schedule() {
     if (_active && state.value['enabled'] == true && state.value['resident_active'] == true) {
-      _timer ??= Timer.periodic(Duration(seconds: _reducedPower ? 4 : 2), (_) => unawaited(_tick()));
+      final seconds = _inactive ? 30 : _reducedPower ? 4 : 2;
+      _timer ??= Timer.periodic(Duration(seconds: seconds), (_) => unawaited(_tick()));
     } else {
       _timer?.cancel();
       _timer = null;
@@ -83,6 +93,7 @@ class CompanionScreenObserver {
 
   void stop() {
     _active = false;
+    _inactive = false;
     _timer?.cancel();
     _timer = null;
     _cancel();
@@ -98,11 +109,13 @@ class CompanionScreenObserver {
     if (_disposed) return;
     stop();
     _disposed = true;
+    _muteEnd?.cancel();
     unawaited(_subscription?.cancel());
     _subscription = null;
     if (agent.onScreenUserText == _userCallback) agent.onScreenUserText = null;
     if (agent.onScreenCost == _costCallback) agent.onScreenCost = null;
     if (agent.onScreenRouteChanged == _routeCallback) agent.onScreenRouteChanged = null;
+    if (agent.onScreenCancelled == _cancelCallback) agent.onScreenCancelled = null;
     state.dispose();
   }
 
@@ -150,6 +163,13 @@ class CompanionScreenObserver {
     }
   }
 
+  /// Ends a 先别吵 early; on the recording route the system asks again.
+  Future<void> unmute() async {
+    if (!_disposed) {
+      _acceptState(await _channel.invokeMethod<Object?>('companionScreenState', const {'op': 'unmute'}));
+    }
+  }
+
   Future<void> requestUsageAccess() async {
     if (!_disposed) {
       _acceptState(await _channel.invokeMethod<Object?>('companionScreenState', const {'op': 'request_usage_access'}));
@@ -164,6 +184,12 @@ class CompanionScreenObserver {
         (next['generation']! as num) < (state.value['generation']! as num)) {
       return;
     }
+    // Switching watching or the resident back on gets a fresh first probe.
+    // Other settings/cost events are not evidence that a locked phone woke.
+    if ((next['enabled'] == true && state.value['enabled'] != true) ||
+        (next['resident_active'] == true && state.value['resident_active'] != true)) {
+      _inactive = false;
+    }
     if (next['generation'] != state.value['generation'] ||
         next['enabled'] != true ||
         (next['muted_until_ms'] as num? ?? 0) > DateTime.now().millisecondsSinceEpoch) {
@@ -176,6 +202,20 @@ class CompanionScreenObserver {
         : 'unchecked';
     _pace.frequency = next['frequency'] as String? ?? 'normal';
     state.value = Map<String, Object?>.unmodifiable(next);
+    _scheduleMuteEnd();
+  }
+
+  void _scheduleMuteEnd() {
+    _muteEnd?.cancel();
+    final quietMs = (state.value['muted_until_ms'] as num? ?? 0) - DateTime.now().millisecondsSinceEpoch;
+    if (quietMs > 0) {
+      _muteEnd = Timer(Duration(milliseconds: quietMs.ceil()), () {
+        if (_disposed) return;
+        state.value = Map<String, Object?>.unmodifiable({...state.value});
+        // Early after the wall clock went back: wait for the deadline again.
+        _scheduleMuteEnd();
+      });
+    }
   }
 
   void _routeChanged() {
@@ -191,7 +231,7 @@ class CompanionScreenObserver {
   }
 
   Future<CompanionScreenVisionRoute?> _refreshVision() async {
-    if (_disposed) return null;
+    if (_disposed || _inactive) return null;
     final settings = state.value;
     final generation = _generation;
     if (settings['vision_enabled'] != true) {
@@ -209,9 +249,14 @@ class CompanionScreenObserver {
     return route;
   }
 
-  void _cancel() {
+  // Agent stop/restart also retires a decoded quip waiting on a native reply.
+  // This callback only drops the sample; it never cancels the Agent again.
+  void _retireSample() {
     _generation++;
     _inFlightSample = null;
+  }
+
+  void _cancel() {
     agent.cancelScreenObservation();
   }
 
@@ -232,7 +277,7 @@ class CompanionScreenObserver {
 
   void _userSaid(String words) {
     _cancel();
-    _pace.userSpoke(agent.lastUserInteractionAtMs);
+    _pace.userSpoke(agent.lastUserInteractionElapsedMs);
     final command = words.trim().replaceAll(RegExp(r'[。！!？?]+$'), '');
     final op = command == '别看了'
         ? 'pause'
@@ -246,6 +291,8 @@ class CompanionScreenObserver {
         if (op == 'pause') 'enabled': false,
         if (op == 'mute') 'muted_until_ms': DateTime.now().millisecondsSinceEpoch + 3600000,
       });
+      // The local quiet also ends on time when the native call never answers.
+      _scheduleMuteEnd();
       unawaited(
         _channel
             .invokeMethod<Object?>('companionScreenState', {'op': op})
@@ -294,29 +341,44 @@ class CompanionScreenObserver {
     return raw?['allowed'] == true;
   }
 
+  void _setInactive(bool value) {
+    if (_inactive == value) return;
+    _inactive = value;
+    _timer?.cancel();
+    _timer = null;
+    _schedule();
+  }
+
   Future<void> _tick() async {
-    _pace.userSpoke(agent.lastUserInteractionAtMs);
+    _pace.userSpoke(agent.lastUserInteractionElapsedMs);
     if (!_enabled) return;
     if (_sampling) {
       await _checkInFlight();
       return;
     }
     if (agent.running) return;
+    if (!_pace.cheapDue(agent.screenElapsedMs)) return;
     _sampling = true;
     final generation = _generation;
     try {
       // Capability discovery sends no model request or screen data. Capture
       // pixels only after that explicit route is supported; other routes keep
       // the original text path before any model handoff occurs.
-      final vision = _pace.cheapDue(DateTime.now().millisecondsSinceEpoch) ? await _refreshVision() : null;
+      final vision = _pace.cheapDue(agent.screenElapsedMs) ? await _refreshVision() : null;
       if (!_enabled || generation != _generation || (vision != null && !vision.isCurrent())) return;
       final sample = await _channel.invokeMapMethod<String, Object?>(
         'companionScreenSample',
         vision?.available == true ? {'image': true, 'generation': state.value['generation']} : null,
       );
-      if (!_enabled || generation != _generation || sample?['status'] != 'observed') return;
+      if (!_enabled || generation != _generation) return;
+      final status = sample?['status'];
+      // A known-inactive probe asks for text only. Native checks its live gate
+      // before and after capture; a non-inactive reply restores normal ticks.
+      // A missing reply is not evidence of recovery.
+      if (status is String) _setInactive(status == 'inactive');
+      if (status != 'observed') return;
       final token = sample!['sample_id'];
-      final now = DateTime.now().millisecondsSinceEpoch;
+      final now = agent.screenElapsedMs;
       if (token is! String ||
           sample['text'] is! String ||
           sample['package_name'] is! String ||
@@ -338,24 +400,26 @@ class CompanionScreenObserver {
       if (!await _permit('cheap', token) || !_enabled || generation != _generation) return;
       _pace.cheapStarted(now);
       if (!await _valid(token, generation)) return;
-      final reading = CompanionScreenReading.parse(
-        await agent.classifyScreen(
-          context: context,
-          vision: image == null ? null : vision,
-          image: image,
-          isCurrentObservation: () => _valid(token, generation),
-        ),
+      final classification = await agent.classifyScreen(
+        context: context,
+        vision: image == null ? null : vision,
+        image: image,
+        isCurrentObservation: () => _valid(token, generation),
       );
+      if (classification == null) return;
+      final reading = CompanionScreenReading.parse(classification.reading);
       if (reading == null || !await _valid(token, generation)) return;
       // This is only a local same-day activity label; no screenshot or source text.
       await _channel.invokeMethod<Object?>('companionScreenState', {'op': 'note', 'scene': reading.scene});
       if (!_enabled || generation != _generation) return;
-      final spokeAt = DateTime.now().millisecondsSinceEpoch;
+      final spokeAt = agent.screenElapsedMs;
       var shown = false;
+      var linePermitted = false;
       if (_pace.seriousDue(spokeAt, reading, userBusy: sample['busy'] != false) &&
           await _permit('serious', token) &&
           _enabled &&
           generation == _generation) {
+        linePermitted = true;
         _pace.seriousStarted(spokeAt);
         shown = await agent.observeScreen(
           context: {
@@ -373,17 +437,21 @@ class CompanionScreenObserver {
           _enabled &&
           generation == _generation &&
           _pace.quipIsNew(reading.quip) &&
-          // Every line she says, a quip too, counts toward an hourly limit the person set.
-          await _permit('serious', token) &&
+          // What she said lately, kept on this phone: survives a restart, and
+          // counts her asides as well as her quips.
+          !agent.screenLineRepeats(reading.quip) &&
+          // A fallback quip shares the slot already reserved for this observation.
+          (linePermitted || await _permit('serious', token)) &&
           await _valid(token, generation)) {
         shown = await agent.presentScreenQuip(
           text: reading.quip,
           emotion: reading.emotion,
           observedAtMs: sample['observed_at_ms']! as int,
+          source: classification.source,
           app: sample['package_name']! as String,
           scene: reading.scene,
         );
-        if (shown) _pace.shown(DateTime.now().millisecondsSinceEpoch, reading, quip: true);
+        if (shown) _pace.shown(agent.screenElapsedMs, reading, quip: true);
       }
     } on Object {
       // Physical receipts stay with the Agent. A failed/absent result is not a
