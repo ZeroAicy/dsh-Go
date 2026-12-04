@@ -140,6 +140,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
             "phone_confirm_long_tap" -> R.string.phone_confirm_long_tap
             "phone_confirm_type" -> R.string.phone_confirm_type
             "phone_confirm_submit" -> R.string.phone_confirm_submit
+            "phone_confirm_existing_submit" -> R.string.phone_confirm_existing_submit
             "phone_confirm_tap_xy" -> R.string.phone_confirm_tap_xy
             "phone_confirm_background_coordinate" -> R.string.phone_confirm_background_coordinate
             "phone_confirm_visual_main" -> R.string.phone_confirm_visual_main
@@ -540,7 +541,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
             LOCAL_OCR_POLICY_FIELD to MlKitLocalOcr.get(app).enabled)
     }
 
-    private fun label(pkg: String): String? = try {
+    internal fun label(pkg: String): String? = try {
         app.packageManager.getApplicationLabel(app.packageManager.getApplicationInfo(pkg, 0)).toString()
     } catch (_: Exception) {
         null

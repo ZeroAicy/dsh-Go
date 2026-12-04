@@ -8,7 +8,7 @@ internal enum class BenchmarkWaitPolicy { BASELINE, RUNTIME }
 
 internal data class DeviceFrame(val windows: List<UiWindow>, val keyboard: Boolean = false,
                                val localText: LocalOcrResult? = null, val secure: Boolean = false,
-                               val hidden: Boolean = false) {
+                               val hidden: Boolean = false, val targetComplete: Boolean = true) {
     fun observation() = ScreenObservation(PACKAGE, windows, DISPLAY, keyboard, false, false,
         ScreenFormat.observationKeys(windows))
 
@@ -65,9 +65,6 @@ internal class ScriptedPhoneDriver(
         private set
     var targetChangeRefusals = 0
         private set
-    var targetRefreshReads = 0
-        private set
-    private var targetRefreshPending = false
     val dispatchedTargets = mutableListOf<ScreenElement>()
 
     override fun availability() = Availability(true)
@@ -117,7 +114,7 @@ internal class ScriptedPhoneDriver(
                        previousKeys: Set<String>? = null): FormattedScreen {
         val formatted = ScreenFormat.format(ScreenInput(id, DeviceFrame.LABEL, DeviceFrame.PACKAGE,
             400, 800, frame.keyboard, frame.windows, detail, previousKeys = previousKeys,
-            captureComplete = frame.windows.isNotEmpty() && frame.windows.all { it.root != null }))
+            captureComplete = frame.targetComplete && frame.windows.isNotEmpty() && frame.windows.all { it.root != null }))
         if (screen != PhoneScreen.BACKGROUND) return formatted
         // BackgroundTree retains spaced header separators and the background marker.
         // Only this header follows that contract; the fixture's body remains ScreenFormat output.
@@ -144,7 +141,7 @@ internal class ScriptedPhoneDriver(
         return RuntimeFrame(snapshot(published), published.formatted,
             listOf("keyboard:${published.frame.keyboard}") + observed.elements,
             published.frame.windows.isNotEmpty() && published.frame.windows.all { it.root != null },
-            hasSecretFields = observed.hasSecretFields)
+            hasSecretFields = observed.hasSecretFields, targetComplete = published.frame.targetComplete)
     }
 
     override fun runtimeFrame(screenId: String): RuntimeFrame? =
@@ -196,10 +193,6 @@ internal class ScriptedPhoneDriver(
     }
 
     override fun observe(detail: Boolean, image: Boolean): ScreenSnapshot {
-        if (targetRefreshPending) {
-            targetRefreshReads++
-            targetRefreshPending = false
-        }
         check(!image) { "Image capture is outside this fixture" }
         val published = publish(capture(), detail)
         val localText = published.frame.localText ?: return snapshot(published)
@@ -230,20 +223,30 @@ internal class ScriptedPhoneDriver(
                 targetMatchAmbiguous = selected is DispatchTargetMatch.Result.Ambiguous,
                 targetMatchCandidates = (selected as? DispatchTargetMatch.Result.Ambiguous)?.candidates.orEmpty()))
         }
-        return Either.Right(info(screenId, elementId, selected.target))
+        return Either.Right(info(screenId, elementId, selected.target.element))
     }
+
+    private class SelectedTarget(val element: ScreenElement, val recordable: Boolean? = null,
+                                 val resolved: PlanSelector.Literal? = null, val resolvedRecordable: Boolean? = null,
+                                 val readPackages: Set<String> = emptySet())
 
     private fun info(screenId: String, elementId: Int, element: ScreenElement) =
         TargetInfo(screenId, elementId, element.role, element.label, element.packageName,
             DeviceFrame.LABEL, element.password, element.secret, element.editable, element.viewId,
                 inputLabel = element.label.takeIf { screen == PhoneScreen.MAIN && element.editable && it.isNotBlank() })
 
-    private fun select(frame: DeviceFrame, element: ScreenElement): DispatchTargetMatch.Result<ScreenElement> {
+    private fun select(frame: DeviceFrame, element: ScreenElement): DispatchTargetMatch.Result<SelectedTarget> {
         runtimeWaits.current()?.request?.dispatchSelector?.let { literal ->
             val current = runtimeCapture(frame)
-            val complete = current.complete && current.formatted.hidden == 0
+            val complete = current.complete && current.targetComplete && current.formatted.hidden == 0
             return when (val found = PhoneSelector.resolve(literal, current.formatted, complete = complete)) {
-                is SelectorResolution.Found -> DispatchTargetMatch.Result.Found(found.element)
+                is SelectorResolution.Found -> {
+                    val bound = PhoneSelector.resolve(PlanSelector.Id(current.snapshot.id, found.element.id),
+                        current.formatted, current.snapshot.id) as SelectorResolution.Found
+                    DispatchTargetMatch.Result.Found(SelectedTarget(found.element, found.recordable,
+                        bound.resolved, bound.recordable,
+                        current.snapshot.readPackages + listOfNotNull(current.snapshot.packageName)))
+                }
                 is SelectorResolution.Ambiguous -> DispatchTargetMatch.Result.Ambiguous(found.candidates.size,
                     found.candidates, incomplete = !complete)
                 SelectorResolution.NotFound -> DispatchTargetMatch.Result.Missing
@@ -252,9 +255,9 @@ internal class ScriptedPhoneDriver(
         val current = ScreenFormat.index(frame.windows)
         return when (val matched = DispatchTargetMatch.resolve(element.dispatchIdentity, element.bounds, current,
             previousMatchCount = element.dispatchIdentityCount, previousComplete = element.dispatchCaptureComplete,
-            currentComplete = frame.windows.isNotEmpty() && frame.windows.all { it.root != null },
+            currentComplete = frame.targetComplete && frame.windows.isNotEmpty() && frame.windows.all { it.root != null },
             identity = { it.element.dispatchIdentity }, bounds = { it.bounds }, exact = { it.fingerprint == element.fingerprint })) {
-            is DispatchTargetMatch.Result.Found -> DispatchTargetMatch.Result.Found(matched.target.element)
+            is DispatchTargetMatch.Result.Found -> DispatchTargetMatch.Result.Found(SelectedTarget(matched.target.element))
             is DispatchTargetMatch.Result.Ambiguous -> matched
             is DispatchTargetMatch.Result.Replaced -> DispatchTargetMatch.Result.Replaced(matched.label)
             DispatchTargetMatch.Result.Missing -> DispatchTargetMatch.Result.Missing
@@ -314,19 +317,27 @@ internal class ScriptedPhoneDriver(
                     return ActionResult(false, "Action deadline reached", deadlineReached = true)
                 val captured = capture()
                 dispatchFrame = captured
-                when (val selected = select(captured, expected)) {
-                    is DispatchTargetMatch.Result.Found -> element = selected.target
+                val selected = when (val matched = select(captured, expected)) {
+                    is DispatchTargetMatch.Result.Found -> matched.target
                     else -> {
                         targetChangeRefusals++
-                        return ActionResult(false, DispatchTargetMatch.refusal(selected, expected.label), snapshot(publish(captured)), targetMatchRefused = true,
-                            targetMatchAmbiguous = selected is DispatchTargetMatch.Result.Ambiguous,
-                            targetMatchCandidates = (selected as? DispatchTargetMatch.Result.Ambiguous)?.candidates.orEmpty())
+                        return ActionResult(false, DispatchTargetMatch.refusal(matched, expected.label), snapshot(publish(captured)), targetMatchRefused = true,
+                            targetMatchAmbiguous = matched is DispatchTargetMatch.Result.Ambiguous,
+                            targetMatchCandidates = (matched as? DispatchTargetMatch.Result.Ambiguous)?.candidates.orEmpty())
                     }
                 }
-                when (request?.onDispatchTarget?.invoke(info(action.screenId, checkNotNull(elementId), element))) {
+                element = selected.element
+                val actual = info(action.screenId, element.id, element).copy(
+                    selectorRecordable = selected.recordable,
+                    selectorResolved = selected.resolved, selectorResolvedRecordable = selected.resolvedRecordable,
+                    selectorReadPackages = selected.readPackages)
+                when (request?.onDispatchTarget?.invoke(actual)) {
                     DispatchTargetAdmission.RECHECK -> continue
                     DispatchTargetAdmission.REFUSE -> return ActionResult(false, "Actual target was not authorized", snapshot(publish(captured)))
-                    else -> break
+                    else -> {
+                        request?.onDispatchTargetObserved?.invoke(actual)
+                        break
+                    }
                 }
             }
         }

@@ -58,7 +58,30 @@ data class ScreenSnapshot(
     internal val imageReadPackages: Set<String> = emptySet(),
     /** The app hides its content from accessibility; text and element actions remain unavailable. */
     val hidden: Boolean = false,
+    /** In-process OCR publication facts for this exact screen, text and encoded image. */
+    internal val ocrPublication: OcrScreenPublication? = null,
 )
+
+/** Producer-owned facts, not input authority. Final filters discard them on withdrawal.
+ * A successful same-frame OCR mask does not relax the native screen's image restrictions. */
+class OcrScreenPublication internal constructor(
+    private val screenId: String,
+    private val renderedText: String,
+    private val publishedImage: ByteArray?,
+    internal val nativeText: String,
+    internal val readOnlyText: String,
+    internal val readOnlyOcrTexts: List<String>,
+    internal val requiresImageMask: Boolean,
+    private val redactedImage: ByteArray?,
+) {
+    internal fun sameText(screen: ScreenSnapshot): Boolean =
+        screen.id == screenId && screen.text == renderedText
+
+    internal fun matches(screen: ScreenSnapshot): Boolean = sameText(screen) && publishedImage === screen.image
+
+    internal fun imageRedacted(screen: ScreenSnapshot): Boolean =
+        matches(screen) && redactedImage != null && redactedImage === screen.image
+}
 
 /** What an element looks like to the safety rules, resolved from a snapshot id + element id. */
 data class TargetInfo(
@@ -85,6 +108,8 @@ data class TargetInfo(
     val inputLabel: String? = null,
     /** Same-observation OCR hit point in screenshot pixels; uses the existing coordinate path. */
     internal val coordinate: Pair<Int, Int>? = null,
+    /** Search action or field metadata observed by the native driver, never entered content. */
+    val isSearchField: Boolean = false,
     /** Actual literal-selection fact from the dispatch capture; absent for numbered targets. */
     internal val selectorRecordable: Boolean? = null,
     /** Public canonical target from this same selection, separate from the requested predicate. */
@@ -105,6 +130,8 @@ sealed interface PhoneAction {
         val text: String,
         /** Press the IME action / Enter after typing. */
         val submit: Boolean = false,
+        /** This call's live consent check; native drivers supply the current search fact. */
+        internal val requiresSearchSubmit: (() -> Boolean)? = null,
     ) : PhoneAction
 
     data class Scroll(override val screenId: String, val elementId: Int?, val direction: Direction) : PhoneAction
@@ -139,6 +166,8 @@ data class ActionResult(
     internal val screenChanged: Boolean? = null,
     /** This request explicitly stopped a subsequent write at its absolute deadline. */
     internal val deadlineReached: Boolean = false,
+    /** Native search consent expired before submit; the Core may ask once outside driver locks. */
+    internal val pendingSearchSubmit: PendingSearchSubmit? = null,
     /** A no-input target mismatch whose diagnostic is derived from the attached fresh screen. */
     internal val targetMatchRefused: Boolean = false,
     /** Literal ambiguity from that same no-input capture; its screen owns the read sources. */
@@ -146,6 +175,16 @@ data class ActionResult(
     /** An incomplete ordinal remains ambiguous even when this capture exposes no candidates. */
     internal val targetMatchAmbiguous: Boolean = false,
 )
+
+/** One original input awaiting ordinary submit consent. Never changes target or replays applied text.
+ * The caller closes this receipt on every exit, including denied consent and a retired owner.
+ */
+interface PendingSearchSubmit : AutoCloseable {
+    val target: TargetInfo
+    val inputApplied: Boolean
+    fun perform(allowed: () -> Boolean): ActionResult
+    override fun close()
+}
 
 /** A definite refusal before collection starts; normal empty and partial results have none. */
 enum class CollectRejection { UNAVAILABLE, INVALID_TARGET, READ_REFUSED }
@@ -197,6 +236,9 @@ interface PhoneDriver {
     /** Accepts only a driver-recorded candidate after the task's final screen filter, including
      * text-only visual observations. A missing candidate is a no-op; not model-delivery evidence. */
     fun acceptVisualObservation(screenId: String) {}
+
+    /** Memory only: retire this exact candidate if the final publication is withdrawn later. */
+    fun rejectVisualObservation(screenId: String) {}
 
     fun collect(screenId: String, listElementId: Int, maxPages: Int, until: String?): CollectResult
 

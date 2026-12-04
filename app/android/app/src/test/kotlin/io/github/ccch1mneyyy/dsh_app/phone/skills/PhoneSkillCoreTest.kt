@@ -540,7 +540,7 @@ class PhoneSkillCoreTest {
                         "globalFacts=${sourceFacts.size} labelFacts=${labelFacts.size} " +
                         "work=${labelFacts.sumOf { it.work.toLong() }} retained=${labelFacts.sumOf { it.retainedBytes.toLong() }}")
                     assertTrue(sourceFacts.isEmpty())
-                    assertEquals(if (clippedInputName) parameterName else displayedInputName, savedParameter.label)
+                    assertEquals(if (clippedInputName) "" else displayedInputName, savedParameter.label)
 
                     val replayDevice = device(newInput)
                     f.mainDriver = replayDevice
@@ -749,7 +749,7 @@ class PhoneSkillCoreTest {
                         "savedTarget=${Json.write(script.steps.last()["on"])} " +
                         "training=[${trainingDevice.actions},${trainingDevice.screenReads},${trainingDevice.captureNodes},${clock.waitMs},${clock.now}]")
                     assertEquals(second, script.steps.last()["on"])
-                    assertTrue(script.parameters.all { it.label == it.name })
+                    assertTrue(script.parameters.all { it.label.isEmpty() })
                     val replayDevice = device("new primary", "new destination")
                     f.mainDriver = replayDevice
                     val replayKey = PhoneSkillRuns.Key("chat", "replay-two-fields")
@@ -1223,7 +1223,9 @@ class PhoneSkillCoreTest {
             assertNotNull(PhoneSkillScriptCompiler.compileRepair(drained.trace, repair.original, repair.plans, emptyList()))
             val deviceBefore = listOf(f.device.actions.toLong(), f.device.screenReads.toLong(),
                 f.device.captureNodes, f.clock.waitMs, f.clock.now)
-            assertNull(f.finish(drained)["ticket"])
+            val reply = f.finish(drained)
+            assertEquals(mapOf("draftSkipped" to "repair"), reply)
+            assertNull(reply["ticket"])
             val repaired = f.reopen().get(f.saved.document.name)
             assertEquals(2, PhoneSkillScript.parse(checkNotNull(repaired.script)).revision)
             assertEquals(1, repaired.history.size)

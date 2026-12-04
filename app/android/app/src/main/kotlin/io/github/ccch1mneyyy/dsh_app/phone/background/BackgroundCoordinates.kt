@@ -49,13 +49,17 @@ internal data class BackgroundCoordinateRequest(
 internal class BackgroundCoordinateObservation private constructor(
     val nonce: String, val scope: Scope, val window: BackgroundVisualObservation.Window,
     val context: String, val image: ImageObservation,
+    private val nativeContext: BackgroundCoordinateContext?,
 ) {
     data class Scope(val display: Any, val owner: String, val target: PhoneAppIdentity)
     private fun sameScope(current: Scope?): Boolean = current != null && scope.display === current.display &&
         scope.owner == current.owner && scope.target == current.target
     fun matches(current: Scope, window: BackgroundVisualObservation.Window?, context: String?,
-                geometry: ImageGeometry, now: Long): Boolean =
-        sameScope(current) && this.window == window && this.context == context &&
+                geometry: ImageGeometry, now: Long, action: BackgroundCoordinateRequest? = null,
+                nativeContext: BackgroundCoordinateContext? = null): Boolean =
+        sameScope(current) && this.window == window &&
+            (this.context == context || action?.gesture == "tap" &&
+                this.nativeContext?.ordinaryTapMatches(nativeContext, action.x, action.y) == true) &&
             image.geometry == geometry && image.isFresh(now)
 
     fun change(current: Scope?, window: BackgroundVisualObservation.Window?, after: ImageObservation?,
@@ -71,17 +75,17 @@ internal class BackgroundCoordinateObservation private constructor(
     companion object {
         fun create(nonce: String, scope: Scope?, window: BackgroundVisualObservation.Window?, context: String?,
                    image: ImageObservation?, complete: Boolean, hasSecrets: Boolean,
-                   now: Long): BackgroundCoordinateObservation? {
+                   now: Long, nativeContext: BackgroundCoordinateContext? = null): BackgroundCoordinateObservation? {
             if (scope == null || window == null || context == null || image == null ||
                 !complete || hasSecrets || !image.isFresh(now)) return null
             if (window.id < 0 || window.left < 0 || window.top < 0 || window.right <= window.left ||
                 window.bottom <= window.top || window.right > image.geometry.width || window.bottom > image.geometry.height) return null
-            return BackgroundCoordinateObservation(nonce, scope, window, context, image)
+            return BackgroundCoordinateObservation(nonce, scope, window, context, image, nativeContext)
         }
     }
 }
 
-/** App-side candidate becomes actionable only when Core retains its image after final filtering. */
+/** App-side candidate becomes actionable only when Core retains its visual observation after final filtering. */
 internal class BackgroundCoordinateImage {
     data class Receipt(val nonce: String, val width: Int, val height: Int) {
         companion object {
@@ -124,6 +128,8 @@ internal class BackgroundCoordinateImage {
             ?: VisualScope.Background(owner, target, Any()))
     }
     @Synchronized fun scope(screenId: String): VisualScope? = scope.takeIf { scopeScreen == screenId }
+    @Synchronized fun acceptedScope(screenId: String): VisualScope? =
+        scope.takeIf { accepted && receipt != null && screen == screenId && scopeScreen == screenId }
     @Synchronized fun invalidateScope() { scopeScreen = null; scope = null }
     @Synchronized fun targetAt(screenId: String, x: Int, y: Int): Int? =
         if (accepted && screen == screenId && scopeScreen == screenId && scope != null)
@@ -166,6 +172,8 @@ internal class BackgroundCoordinateImage {
         this.secretBounds = secretBounds.toList()
     }
     @Synchronized fun accept(screenId: String) { if (screen == screenId && receipt != null) accepted = true }
+    @Synchronized fun isAccepted(screenId: String): Boolean = accepted && screen == screenId && receipt != null
+    @Synchronized fun reject(screenId: String) { if (screen == screenId) clear() }
     @Synchronized fun take(screenId: String, valid: (Receipt) -> Boolean = { true }): Receipt? {
         val result = receipt.takeIf { accepted && screen == screenId }
         // Pure argument validation runs against the same receipt that would be consumed.

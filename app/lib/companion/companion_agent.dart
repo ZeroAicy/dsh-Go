@@ -131,6 +131,7 @@ class CompanionAgent extends ChangeNotifier {
 
   DateTime? get lastUserInteractionAt => _visit?.lastUserInteractionAt;
   int? get lastUserInteractionElapsedMs => _visit?.lastUserInteractionElapsedMs;
+  int? get lastUserReplyElapsedMs => _visit?.lastUserReplyElapsedMs;
   /// Time for the screen's pace, untouched by the person changing the clock.
   /// A phone without a readable elapsed clock uses the wall clock, so her
   /// screen lines never stop for good.
@@ -141,6 +142,7 @@ class CompanionAgent extends ChangeNotifier {
 
   void Function(String)? onScreenUserText;
   void Function(String requestId, int atMs, double? estimatedCny)? onScreenCost;
+  void Function(bool succeeded)? onScreenVisionResult;
   void Function()? onScreenRouteChanged;
   void Function()? onScreenCancelled;
 

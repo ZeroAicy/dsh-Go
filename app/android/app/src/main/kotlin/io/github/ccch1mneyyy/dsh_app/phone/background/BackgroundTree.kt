@@ -47,6 +47,8 @@ data class Element(
     val bounds: ElementBounds? = null,
     /** Native input name, kept separate from a label that may display entered text. */
     val inputLabel: String? = null,
+    /** Native search field classification carried in the existing element flags. */
+    val isSearchField: Boolean = false,
     /** Native identity used only for dispatch; not the runtime's local window group. */
     val nativeWindowId: Int? = null,
     val nativeBounds: ElementBounds? = null,
@@ -57,6 +59,8 @@ data class Element(
     val nativeIdentityCount: Int? = null,
     /** Native capture completeness, before the wire prefix is capped. */
     val nativeCaptureComplete: Boolean = false,
+    /** Raw native class; only list matching uses it. Empty retains an unknown native class. */
+    val nativeClassName: String? = null,
     /** Same-dispatch literal projection only; never part of ordinary screen arrays or identity. */
     internal val selectorRecordable: Boolean? = null,
     /** Public canonical target from this same selection, separate from the requested predicate. */

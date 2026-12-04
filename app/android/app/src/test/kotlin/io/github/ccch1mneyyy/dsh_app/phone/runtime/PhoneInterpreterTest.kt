@@ -128,6 +128,21 @@ class PhoneInterpreterTest {
     }
     private fun execute(host: Host, vararg steps: PlanStep, budget: Long = 1_000, legacy: Boolean = false) =
         PhoneInterpreter(host).run(PhonePlan(steps.toList()), { budget - host.now }, legacy)
+    @Test fun parserWarningsSurviveSuccessfulAndEarlyTerminalResultsWithoutChangingExecution() {
+        val plan = PhonePlanParser.parse("""{"steps":[{"do":"tap","on":{"text":"next"},"extra":true}]}""")
+        for (outcome in listOf(PlanOutcome.DONE, PlanOutcome.STOPPED, PlanOutcome.TIMEOUT)) {
+            val host = Host(frame()).apply { if (outcome == PlanOutcome.STOPPED) haltAtCheck = 1 }
+            val result = PhoneInterpreter(host).run(plan, { if (outcome == PlanOutcome.TIMEOUT) 0 else 1_000 - host.now })
+            assertEquals(outcome, result.outcome)
+            assertEquals(plan.warnings, result.warnings)
+            assertEquals(plan.warnings, result.toJson()["warnings"])
+            assertEquals(if (outcome == PlanOutcome.DONE) 1 else 0, host.actions.size)
+            assertEquals(if (outcome == PlanOutcome.DONE) 1 else 0, host.observes)
+            if (outcome == PlanOutcome.STOPPED) assertEquals("paused", result.message)
+            assertTrue(result.steps.all { it.completed })
+        }
+        assertFalse(PhonePlanResult(PlanOutcome.DONE).toJson().containsKey("warnings"))
+    }
 
     @Test fun aMissingPostreadRetainsTheEarlierFramesCompletionLimit() {
         for (coverage in listOf("complete", "partial", "hidden")) {
@@ -830,6 +845,85 @@ class PhoneInterpreterTest {
         assertEquals(1, host.actions.size)
         assertEquals(partial.snapshot.text, result.screen)
         assertTrue(result.message.orEmpty().contains("尚不能确认计划完成"))
+    }
+
+    @Test fun recoveredPlansKeepThePartialFrameCompletionAndOrdinalGuards() {
+        for (ordinal in listOf(false, true)) {
+            val partial = frame(complete = false)
+            val host = Host(partial).apply { dispatchFrameNullAt = 1 }
+            val raw = if (ordinal) listOf(mapOf("do" to "tap",
+                "on" to mapOf("text" to "next", "index" to 0), "extra" to true))
+            else listOf(mapOf("do" to "read", "extra" to true), mapOf("do" to "key", "key" to "back"))
+            val plan = PhonePlanParser.parse(mapOf("steps" to raw))
+            val result = PhoneInterpreter(host).run(plan, { 1_000L - host.now })
+            assertEquals(if (ordinal) PlanOutcome.AMBIGUOUS else PlanOutcome.STOPPED, result.outcome)
+            assertEquals(plan.warnings, result.warnings)
+            assertTrue(result.warnings.isNotEmpty())
+            assertEquals(if (ordinal) 0 else 1, host.actions.size)
+            assertEquals(1, host.observes)
+            assertEquals(if (ordinal) 2L else 10L, host.now)
+            assertEquals(partial.snapshot.text, result.screen)
+        }
+    }
+
+    /** Two application windows exist, but the native capture stopped after the front one. */
+    private fun targetWindowFrame(capturedCount: Int): RuntimeFrame {
+        val windows = (1..2).map { id -> UiWindow(id, WindowKind.APP, "example.app$id", null, bounds,
+            UiNode(bounds = bounds, children = listOf(button("next")))) }
+        val captured = windows.take(capturedCount)
+        val formatted = ScreenFormat.format(ScreenInput("s1", "Example", "example.app1", 400, 800, false, captured))
+        return RuntimeFrame(ScreenSnapshot("s1", formatted.text, "Example", "example.app1"), formatted,
+            ScreenFormat.observationKeys(captured), complete = true, targetComplete = captured.size == windows.size)
+    }
+
+    @Test fun anOrdinalCannotSelectFromOnlyOneOfTwoApplicationWindows() {
+        val current = targetWindowFrame(capturedCount = 1)
+        for (selector in listOf(PlanSelector.Literal(text = "next", index = 0),
+            PlanSelector.Literal(text = "next", index = 1), PlanSelector.Literal(text = "missing", index = 0))) {
+            val host = Host(current)
+            val result = execute(host, PlanStep(PlanAction.Tap(selector), optional = true))
+            assertEquals(PlanOutcome.AMBIGUOUS, result.outcome)
+            assertTrue(result.message.orEmpty().contains("页面观测不完整"))
+            assertTrue(host.actions.isEmpty())
+            assertEquals(1, host.observes)
+            assertEquals(2L, host.now)
+            assertFalse(result.steps.single().skipped)
+            assertEquals(current.snapshot.text, result.screen)
+        }
+    }
+
+    @Test fun targetCoverageDoesNotChangeUnindexedActionsOrFrameCompletion() {
+        val partialTargets = targetWindowFrame(capturedCount = 1)
+        val unique = Host(partialTargets)
+        assertEquals(PlanOutcome.DONE, execute(unique, tap()).outcome)
+        assertEquals(1, unique.actions.size)
+        assertEquals(1, unique.observes)
+        assertEquals(10L, unique.now)
+        val read = Host(partialTargets)
+        assertEquals(PlanOutcome.DONE, execute(read, PlanStep(PlanAction.Read)).outcome)
+        assertTrue(read.actions.isEmpty())
+        assertEquals(1, read.observes)
+        val complete = Host(targetWindowFrame(capturedCount = 2))
+        assertEquals(PlanOutcome.DONE, execute(complete,
+            PlanStep(PlanAction.Tap(PlanSelector.Literal(text = "next", index = 1)))).outcome)
+        assertEquals(1, complete.actions.size)
+        assertEquals(2, complete.targets.single())
+    }
+
+    @Test fun targetCoverageAppliesToConditionOrdinalsWithoutChangingGoneOrChanged() {
+        val current = targetWindowFrame(capturedCount = 1)
+        for (selector in listOf(PlanSelector.Literal(text = "next", index = 0),
+            PlanSelector.Literal(text = "missing", index = 0),
+            PlanSelector.Literal(text = "next", within = PlanSelector.Literal(text = "next", index = 0)))) {
+            for (condition in listOf(PlanCondition.Exists(selector), PlanCondition.Gone(selector),
+                PlanCondition.TextEquals(selector, "next"))) {
+                assertTrue(RuntimeConditions.check(condition, current, null) is ConditionCheck.Ambiguous)
+            }
+        }
+        assertSame(ConditionCheck.Met, RuntimeConditions.check(
+            PlanCondition.Gone(PlanSelector.Literal(text = "missing")), current, null))
+        val before = current.copy(observationKeys = listOf("earlier"))
+        assertSame(ConditionCheck.Met, RuntimeConditions.check(PlanCondition.Changed, current, before))
     }
 
     @Test fun aPartialFrameCannotSatisfyAnIndexedExpectation() {

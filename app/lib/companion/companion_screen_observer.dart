@@ -16,6 +16,8 @@ class CompanionScreenObserver {
     agent.onScreenUserText = _userCallback;
     _costCallback = _recordCost;
     agent.onScreenCost = _costCallback;
+    _visionCallback = _visionResult;
+    agent.onScreenVisionResult = _visionCallback;
     _routeCallback = _routeChanged;
     agent.onScreenRouteChanged = _routeCallback;
     _cancelCallback = _retireSample;
@@ -27,12 +29,16 @@ class CompanionScreenObserver {
   static const _events = EventChannel('dsh/companion_screen/state');
   final state = ValueNotifier<Map<String, Object?>>(const {'enabled': false});
   final _pace = CompanionScreenPace();
+  Record? _quipHistoryScope;
   late final void Function(String) _userCallback;
   late final void Function(String, int, double?) _costCallback;
+  late final void Function(bool) _visionCallback;
   late final void Function() _routeCallback;
   late final void Function() _cancelCallback;
   StreamSubscription<dynamic>? _subscription;
   Timer? _timer;
+  Timer? _captureRetry;
+  int _captureRetrySeconds = 0;
 
   /// Publishes the state again when a 先别吵 runs out, for what shows "quiet until".
   Timer? _muteEnd;
@@ -44,6 +50,7 @@ class CompanionScreenObserver {
   bool _inactive = false;
   int _generation = 0;
   String? _inFlightSample;
+  int _visionFailures = 0;
 
   void start() {
     if (_disposed || _active) return;
@@ -114,6 +121,7 @@ class CompanionScreenObserver {
     _subscription = null;
     if (agent.onScreenUserText == _userCallback) agent.onScreenUserText = null;
     if (agent.onScreenCost == _costCallback) agent.onScreenCost = null;
+    if (agent.onScreenVisionResult == _visionCallback) agent.onScreenVisionResult = null;
     if (agent.onScreenRouteChanged == _routeCallback) agent.onScreenRouteChanged = null;
     if (agent.onScreenCancelled == _cancelCallback) agent.onScreenCancelled = null;
     state.dispose();
@@ -195,9 +203,18 @@ class CompanionScreenObserver {
         (next['muted_until_ms'] as num? ?? 0) > DateTime.now().millisecondsSinceEpoch) {
       _cancel();
     }
+    final visionChanged = next['vision_enabled'] != state.value['vision_enabled'] ||
+        next['vision_host'] != state.value['vision_host'] ||
+        !mapEquals(
+          ModelSelection.fromJson(next['vision_selection'])?.toJson(),
+          ModelSelection.fromJson(state.value['vision_selection'])?.toJson(),
+        );
+    if (visionChanged) _visionFailures = 0;
     next['vision_status'] = next['vision_enabled'] != true
         ? 'off'
-        : next['generation'] == state.value['generation']
+        : _visionFailures > 1
+        ? 'failed'
+        : !visionChanged && next['generation'] == state.value['generation']
         ? state.value['vision_status'] ?? 'unchecked'
         : 'unchecked';
     _pace.frequency = next['frequency'] as String? ?? 'normal';
@@ -220,6 +237,7 @@ class CompanionScreenObserver {
 
   void _routeChanged() {
     if (_disposed) return;
+    _visionFailures = 0;
     _cancel();
     _visionStatus('unchecked');
     unawaited(_refreshVision());
@@ -230,8 +248,16 @@ class CompanionScreenObserver {
     state.value = Map<String, Object?>.unmodifiable({...state.value, 'vision_status': status});
   }
 
+  void _visionResult(bool succeeded) {
+    if (_disposed) return;
+    _visionFailures = succeeded ? 0 : _visionFailures + 1;
+    // Two consecutive unusable picture replies make the failure visible.
+    // This is display state only: it never disables later image attempts.
+    _visionStatus(_visionFailures > 1 ? 'failed' : 'available');
+  }
+
   Future<CompanionScreenVisionRoute?> _refreshVision() async {
-    if (_disposed || _inactive) return null;
+    if (_disposed || _inactive || _captureRetry != null) return null;
     final settings = state.value;
     final generation = _generation;
     if (settings['vision_enabled'] != true) {
@@ -242,10 +268,10 @@ class CompanionScreenObserver {
       _visionStatus('unavailable');
       return null;
     }
-    _visionStatus('checking');
+    if (_visionFailures < 2) _visionStatus('checking');
     final route = await agent.prepareScreenVision(settings);
     if (_disposed || generation != _generation || settings['generation'] != state.value['generation']) return null;
-    _visionStatus(route?.available == true ? 'available' : 'unavailable');
+    _visionStatus(route?.available == true ? (_visionFailures > 1 ? 'failed' : 'available') : 'unavailable');
     return route;
   }
 
@@ -254,6 +280,9 @@ class CompanionScreenObserver {
   void _retireSample() {
     _generation++;
     _inFlightSample = null;
+    _captureRetry?.cancel();
+    _captureRetry = null;
+    _captureRetrySeconds = 0;
   }
 
   void _cancel() {
@@ -277,11 +306,16 @@ class CompanionScreenObserver {
 
   void _userSaid(String words) {
     _cancel();
-    _pace.userSpoke(agent.lastUserInteractionElapsedMs);
-    final command = words.trim().replaceAll(RegExp(r'[。！!？?]+$'), '');
-    final op = command == '别看了'
+    _pace.userSpoke(agent.lastUserReplyElapsedMs);
+    // Match a whole request: quoted or discussed wording is not an order.
+    final command = words.trim()
+        .replaceAll(RegExp(r'\s+'), '')
+        .replaceAll(RegExp(r'[。！!？?]+$'), '')
+        .replaceFirst(RegExp(r'^(?:(?:请|麻烦)你?|你)?(?:[，,]?能不能)?[，,]?'), '')
+        .replaceFirst(RegExp(r'[，,]?(?:好吗|好不好|可以吗|行吗)$'), '');
+    final op = RegExp(r'^(?:先)?(?:别看了|(?:别|不要)(?:再)?看(?:我(?:的)?)?屏幕(?:了)?)$').hasMatch(command)
         ? 'pause'
-        : command == '先别吵'
+        : RegExp(r'^(?:先)?(?:别吵(?:我)?(?:了)?|安静(?:一)?会(?:儿)?)$').hasMatch(command)
         ? 'mute'
         : null;
     if (op != null) {
@@ -338,7 +372,18 @@ class CompanionScreenObserver {
       'tier': tier,
       'sample_id': sample,
     });
+    _acceptState(raw);
     return raw?['allowed'] == true;
+  }
+
+  Future<void> _noteFailure(String reason, int generation) async {
+    if (!_enabled || generation != _generation) return;
+    final raw = await _channel.invokeMethod<Object?>('companionScreenState', {
+      'op': 'note',
+      'generation': state.value['generation'],
+      'reason': reason,
+    });
+    if (_enabled && generation == _generation) _acceptState(raw);
   }
 
   void _setInactive(bool value) {
@@ -349,14 +394,28 @@ class CompanionScreenObserver {
     _schedule();
   }
 
+  void _retryCaptureAfter(String status) {
+    _captureRetry?.cancel();
+    _captureRetry = null;
+    if (!const {'unchanged', 'protected', 'phone_busy'}.contains(status)) {
+      _captureRetrySeconds = 0;
+      return;
+    }
+    // Full capture and capability discovery can wait while the lit screen
+    // stays unavailable. Keep the existing slow-probe ceiling, without
+    // treating a failed capture as a completed glance or a spoken line.
+    _captureRetrySeconds = (_captureRetrySeconds * 2).clamp(4, 30).toInt();
+    _captureRetry = Timer(Duration(seconds: _captureRetrySeconds), () => _captureRetry = null);
+  }
+
   Future<void> _tick() async {
-    _pace.userSpoke(agent.lastUserInteractionElapsedMs);
+    _pace.userSpoke(agent.lastUserReplyElapsedMs);
     if (!_enabled) return;
     if (_sampling) {
       await _checkInFlight();
       return;
     }
-    if (agent.running) return;
+    if (agent.running || _captureRetry != null) return;
     if (!_pace.cheapDue(agent.screenElapsedMs)) return;
     _sampling = true;
     final generation = _generation;
@@ -375,8 +434,16 @@ class CompanionScreenObserver {
       // A known-inactive probe asks for text only. Native checks its live gate
       // before and after capture; a non-inactive reply restores normal ticks.
       // A missing reply is not evidence of recovery.
-      if (status is String) _setInactive(status == 'inactive');
-      if (status != 'observed') return;
+      if (status is String) {
+        _setInactive(status == 'inactive');
+        _retryCaptureAfter(status);
+      }
+      if (status != 'observed') {
+        if (status == 'projection_required' || status == 'usage_access_required') {
+          await _noteFailure('permission_required', generation);
+        }
+        return;
+      }
       final token = sample!['sample_id'];
       final now = agent.screenElapsedMs;
       if (token is! String ||
@@ -393,69 +460,112 @@ class CompanionScreenObserver {
         'type': 'screen_observation',
         'observed_at_ms': sample['observed_at_ms'],
         'package_name': sample['package_name'],
+        'app_label': sample['app_label'],
         'window_title': sample['window_title'],
         'capture_method': sample['capture_method'],
         'text': sample['text'],
+        'element_texts': sample['element_texts'],
       };
       if (!await _permit('cheap', token) || !_enabled || generation != _generation) return;
       _pace.cheapStarted(now);
       if (!await _valid(token, generation)) return;
+      String? failure;
       final classification = await agent.classifyScreen(
         context: context,
         vision: image == null ? null : vision,
         image: image,
         isCurrentObservation: () => _valid(token, generation),
+        onFailure: (reason) {
+          failure = reason;
+        },
       );
-      if (classification == null) return;
-      final reading = CompanionScreenReading.parse(classification.reading);
-      if (reading == null || !await _valid(token, generation)) return;
-      // This is only a local same-day activity label; no screenshot or source text.
-      await _channel.invokeMethod<Object?>('companionScreenState', {'op': 'note', 'scene': reading.scene});
-      if (!_enabled || generation != _generation) return;
-      final spokeAt = agent.screenElapsedMs;
-      var shown = false;
-      var linePermitted = false;
-      if (_pace.seriousDue(spokeAt, reading, userBusy: sample['busy'] != false) &&
-          await _permit('serious', token) &&
-          _enabled &&
-          generation == _generation) {
-        linePermitted = true;
-        _pace.seriousStarted(spokeAt);
-        shown = await agent.observeScreen(
-          context: {
-            ...context,
-            'scene': reading.scene,
-            'mood': reading.mood,
-            'salience': reading.salience,
-            'emotion': reading.emotion,
-          },
-          isCurrentObservation: () => _valid(token, generation, requireIdle: _pace.waitsForIdle(reading)),
-        );
-        if (shown) _pace.shown(spokeAt, reading, quip: false);
+      if (classification == null) {
+        if (failure case final reason?) await _noteFailure(reason, generation);
+        return;
       }
-      if (!shown &&
-          _enabled &&
-          generation == _generation &&
-          _pace.quipIsNew(reading.quip) &&
-          // What she said lately, kept on this phone: survives a restart, and
-          // counts her asides as well as her quips.
-          !agent.screenLineRepeats(reading.quip) &&
-          // A fallback quip shares the slot already reserved for this observation.
-          (linePermitted || await _permit('serious', token)) &&
-          await _valid(token, generation)) {
-        shown = await agent.presentScreenQuip(
+      final reading = CompanionScreenReading.parse(classification.reading);
+      if (reading == null) {
+        await _noteFailure('request_failed', generation);
+        return;
+      }
+      if (!await _valid(token, generation)) return;
+      // This is only a local same-day activity label; no screenshot or source text.
+      _acceptState(
+        await _channel.invokeMethod<Object?>('companionScreenState', {
+          'op': 'note', 'scene': reading.scene, 'reason': null, 'generation': state.value['generation'],
+        }),
+      );
+      if (!_enabled || generation != _generation) return;
+      final historyScope = agent.screenHistoryScope;
+      if (_quipHistoryScope != historyScope) {
+        _pace.clearQuips();
+        _quipHistoryScope = historyScope;
+      }
+      bool isNewLine(String text) {
+        final words = companionScreenLineWords(text);
+        return _pace.quipIsNew(
+          words,
+          now: agent.screenElapsedMs,
+          earlierRepeats: () => agent.screenLineRepeats(words),
+        );
+      }
+      var lineShown = false;
+      void presented(String text) {
+        lineShown = true;
+        _pace.shown(agent.screenElapsedMs, reading, quip: false, text: text);
+        final currentScope = agent.screenHistoryScope;
+        if (historyScope != currentScope) {
+          // The display happened, but its old words do not belong here.
+          _pace.clearQuips();
+          _quipHistoryScope = currentScope;
+        }
+      }
+      var linePermitted = false;
+      if (isNewLine(reading.quip)) {
+        if (!await _permit('serious', token) || !await _valid(token, generation)) return;
+        linePermitted = true;
+        await agent.presentScreenQuip(
           text: reading.quip,
           emotion: reading.emotion,
           observedAtMs: sample['observed_at_ms']! as int,
           source: classification.source,
           app: sample['package_name']! as String,
           scene: reading.scene,
+          onShown: presented,
         );
-        if (shown) _pace.shown(agent.screenElapsedMs, reading, quip: true);
+        if (lineShown) return;
+      }
+      final spokeAt = agent.screenElapsedMs;
+      if (_pace.seriousDue(spokeAt, reading, userBusy: sample['busy'] != false) &&
+          // A rejected presentation can reuse this observation's line slot.
+          (linePermitted || await _permit('serious', token)) &&
+          _enabled &&
+          generation == _generation) {
+        _pace.seriousStarted(spokeAt);
+        failure = null;
+        final shown = await agent.observeScreen(
+          context: {
+            ...context,
+            'scene': reading.scene,
+            'mood': reading.mood,
+            'salience': reading.salience,
+            'emotion': reading.emotion,
+            'quip': reading.quip,
+            if (classification.reading['saw'] case final String saw) 'saw': saw,
+          },
+          isCurrentObservation: () => _valid(token, generation, requireIdle: _pace.waitsForIdle(reading)),
+          lineRepeats: (text) => !isNewLine(text),
+          onShown: presented,
+          onFailure: (reason) {
+            failure = reason;
+          },
+        );
+        // onShown already counts a presented line for the pace.
+        if (!shown && failure != null) await _noteFailure(failure!, generation);
       }
     } on Object {
-      // Physical receipts stay with the Agent. A failed/absent result is not a
-      // displayed line and therefore never increments unanswered backoff.
+      // Physical receipts stay with the Agent. Its presentation callback
+      // already counted any visible line before a later storage failure.
     } finally {
       if (generation == _generation) _inFlightSample = null;
       _sampling = false;

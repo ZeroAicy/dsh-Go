@@ -38,9 +38,9 @@ export function nativeBridge() {
     child.stdin.on('error', connection.fail);
     child.stdout.setEncoding('utf8').on('data', data => {
       connection.buffer += data;
-      if (connection.buffer.length > 2 * 1024 * 1024) { connection.fail(); return; }
       for (;;) {
         const end = connection.buffer.indexOf('\n');
+        if ((end < 0 ? connection.buffer.length : end + 1) > 2 * 1024 * 1024) { connection.fail(); return; }
         if (end < 0) break;
         let response;
         try { response = JSON.parse(connection.buffer.slice(0, end)); }
@@ -182,15 +182,13 @@ export function attachPhoneSkills(ctx, bridge, renderSkillContent, guestNames = 
       state.turn = { number, route: undefined, mixed: false, signalMismatch: false, ready: [], pending: undefined,
         controller: new AbortController(), ending: false, observationComplete: true,
         goalCandidates: new Map(), goals: new Map(), readReceipts: new Set() };
-      state.loaded.clear();
-      state.proofs.clear();
     }
     return state.turn;
   }
   function addAgent(agent) {
     if (states.has(agent)) return states.get(agent).ready;
     const state = { agent, enabled: false, catalog: [], quarantine: [], selected: new Set(),
-      loaded: new Map(), proofs: new Map(), invalidate: () => {}, closed: false,
+      loaded: new Map(), proofs: new Map(), pendingResults: new Map(), invalidate: () => {}, closed: false,
       release: () => {}, off: () => {} };
     states.set(agent, state);
     sessions.set(agent.session.id, state);
@@ -215,11 +213,12 @@ export function attachPhoneSkills(ctx, bridge, renderSkillContent, guestNames = 
               ];
             },
             async get(candidate) {
+              const readTurn = state.turn?.number;
               const skill = await bridge.call({ op: 'get', name: candidate.name });
               if (!skill || skill.error) return undefined;
               const value = { ...summary(skill, state), content: skillContent(skill) };
               // Returning a disabled definition also closes a list/get suspension race.
-              state.loaded.set(skill.name, { name: skill.name, fingerprint: skill.readFingerprint,
+              state.loaded.set(skill.name, { name: skill.name, fingerprint: skill.readFingerprint, turn: readTurn,
                 content: value.content, rendered: renderSkillContent(value) });
               return value;
             },
@@ -228,7 +227,14 @@ export function attachPhoneSkills(ctx, bridge, renderSkillContent, guestNames = 
       } });
       await state.mount;
       state.off = agent.ctx.on('session/event', (session, event) => {
-        if (session !== agent.session || event.type !== 'assistant/message') return;
+        if (session !== agent.session) return;
+        if (event.type === 'tool/result') {
+          const message = event.data.message, proof = state.pendingResults.get(message.toolCallId);
+          state.pendingResults.delete(message.toolCallId);
+          if (proof && !message.isError && plainText(message) === proof.rendered) state.proofs.set(message.id, proof);
+          return;
+        }
+        if (event.type !== 'assistant/message') return;
         const run = turn(state, event.data.turn);
         const source = event.data.message.source;
         const pending = run.pending;
@@ -304,20 +310,41 @@ export function attachPhoneSkills(ctx, bridge, renderSkillContent, guestNames = 
       run.adapterRevision ??= adapterRevision;
       if (run.route && (run.route.provider !== route.provider || run.route.model !== route.model)) run.mixed = true;
       run.route = route;
-      const reads = new Map();
+      // Discard any proof whose tool result never reached the session.
+      state.pendingResults.clear();
+      const reads = new Map(), loaded = new Map(), proofs = new Map();
+      const catalog = new Map(state.catalog.map(skill => [skill.name, skill]));
+      const eligible = proof => {
+        // This turn's slash get can be newer than its catalog; native validates fresh reads.
+        if (proof.turn === run.number) return true;
+        const current = catalog.get(proof.name);
+        return current !== undefined && current.state !== 'suspended' &&
+          current.readFingerprint === proof.fingerprint;
+      };
       for (const message of options.messages) {
         if (message.role === 'user' && message.source?.kind === 'user' &&
           run.goalCandidates.get(message.id) === plainText(message))
           run.goals.set(message.id, plainText(message));
-        if (message.role === 'tool' && !message.isError) {
-          const proof = state.proofs.get(message.toolCallId);
-          if (proof && plainText(message) === proof.rendered) reads.set(proof.name, proof);
+        if (message.role === 'tool') {
+          const proof = state.proofs.get(message.id);
+          if (proof) {
+            proofs.set(message.id, proof);
+            if (!message.isError && eligible(proof) && plainText(message) === proof.rendered)
+              reads.set(proof.name, proof);
+          }
         } else if (message.role === 'user' && message.source?.kind === 'skill-invocation' &&
           message.source.form === 'instructions') {
           const proof = state.loaded.get(message.source.name);
-          if (proof && plainText(message) === proof.rendered) reads.set(proof.name, proof);
+          if (proof) {
+            loaded.set(message.source.name, proof);
+            if (eligible(proof) && plainText(message) === proof.rendered) reads.set(proof.name, proof);
+          }
         }
       }
+      // Keep witnesses only while their message identities remain in actual model input.
+      // A content projection may later restore the exact body without another skill read.
+      state.loaded = loaded;
+      state.proofs = proofs;
       run.pending = { ...route, step: run.step,
         reads: [...reads.values()].map(({ name, fingerprint }) => ({ name, fingerprint })) };
     }
@@ -325,11 +352,11 @@ export function attachPhoneSkills(ctx, bridge, renderSkillContent, guestNames = 
   });
   ctx.on('tools/result', (exec, result) => {
     const state = lookup(exec.agent);
-    if (!state || exec.name !== 'skill' || exec.parent !== undefined || result.isError) return;
+    if (!state || exec.name !== 'skill' || exec.parent !== undefined || !exec.phoneCaller || result.isError) return;
     const proof = state.loaded.get(result.value?.name);
     if (proof && result.value.provider === PROVIDER && result.value.content === proof.content &&
       result.content.length === 1 && result.content[0].type === 'text' && result.content[0].text === proof.rendered)
-      state.proofs.set(exec.callId, proof);
+      state.pendingResults.set(exec.callId, proof);
   });
   ctx.on('tools/pre-execute', async (exec, next) => {
     const state = lookup(exec.agent), run = state?.turn;
@@ -408,9 +435,9 @@ export function attachPhoneSkills(ctx, bridge, renderSkillContent, guestNames = 
       signal.throwIfAborted();
       if (state.closed || disposed) throw new Error('PHONE_SKILLS_RETIRED');
       const ticket = proposal.ticket;
-      proposal = undefined;
       const response = [...textBlocks].sort(([a], [b]) => a - b).map(([, text]) => text).join('');
       const accepted = await bridge.call({ op: 'offer', ticket, response });
+      proposal = undefined;
       if (accepted.draftSkipped) warn('DRAFT_SKIPPED: ' + accepted.draftSkipped + ' phase=offer');
       if (accepted.error) warn('DRAFT_REFUSED');
     } catch {
