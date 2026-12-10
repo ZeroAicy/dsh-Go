@@ -56,6 +56,7 @@ class PetOverlayStatus {
     this.phoneTaskActive = false,
     this.taskPaused = false,
     this.errorCode,
+    this.companionLineVisible = false,
     this.companionRendering = false,
     this.companionFallback = false,
     this.companionProblem,
@@ -80,6 +81,7 @@ class PetOverlayStatus {
     phoneTaskActive: m['phoneTaskActive'] == true,
     taskPaused: m['paused'] == true || m['needsStopConfirmation'] == true,
     errorCode: m['errorCode'] is String ? m['errorCode']! as String : null,
+    companionLineVisible: m['companionLineVisible'] == true,
     companionRendering: m['companionRendering'] == true,
     companionFallback: m['companionFallback'] == true,
     companionProblem: m['companionProblem'] is String ? m['companionProblem'] as String : null,
@@ -112,6 +114,9 @@ class PetOverlayStatus {
   /// Not native: set by [PetOverlayController] when a trip to system
   /// settings came back without the permission (the row says 「未授权」).
   final bool refused;
+
+  /// The native companion bubble is still attached to its current line.
+  final bool companionLineVisible;
   final bool companionRendering;
   final bool companionFallback;
   final String? companionProblem;
@@ -154,6 +159,7 @@ class PetOverlayStatus {
     phoneTaskActive: phoneTaskActive,
     taskPaused: taskPaused,
     errorCode: errorCode,
+    companionLineVisible: companionLineVisible,
     companionRendering: companionRendering,
     companionFallback: companionFallback,
     companionProblem: companionProblem,
@@ -182,12 +188,13 @@ class PetOverlayStatus {
       other.phoneTaskActive == phoneTaskActive &&
       other.taskPaused == taskPaused &&
       other.errorCode == errorCode &&
+      other.companionLineVisible == companionLineVisible &&
       other.companionRendering == companionRendering &&
       other.companionFallback == companionFallback &&
       other.companionProblem == companionProblem;
 
   @override
-  int get hashCode => Object.hash(
+  int get hashCode => Object.hashAll([
     native,
     enabled,
     alwaysShow,
@@ -205,10 +212,11 @@ class PetOverlayStatus {
     phoneTaskActive,
     taskPaused,
     errorCode,
+    companionLineVisible,
     companionRendering,
     companionFallback,
     companionProblem,
-  );
+  ]);
 
   @override
   String toString() =>
@@ -427,12 +435,6 @@ class PetOverlayChannel {
 }
 
 final petOverlayChannelProvider = Provider<PetOverlayChannel>((ref) => PetOverlayChannel());
-
-/// 「宠物设置」 from the floating pet's menu. Whoever owns navigation listens
-/// and opens `PetSettingsPage`.
-final petOverlaySettingsRequestsProvider = StreamProvider<void>(
-  (ref) => ref.watch(petOverlayChannelProvider).settingsRequests,
-);
 
 /// The overlay's status and its switches, for the settings group and the
 /// restricted-settings guide.

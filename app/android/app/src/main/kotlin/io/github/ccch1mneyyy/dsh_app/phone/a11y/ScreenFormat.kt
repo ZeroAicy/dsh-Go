@@ -120,6 +120,10 @@ class FormattedScreen(
     internal val readOnlyOcrTexts: List<String> = emptyList(),
     /** Private native-region facts from this same tree, never from OCR or public row numbers. */
     internal val nativeRead: NativeReadObservation? = null,
+    /** Set by the native formatter only when all contributing windows have this package. */
+    internal val nativeWindowPackage: String? = null,
+    /** Masked terms from the visible rows of a companion tree sample. */
+    internal val companionElementTexts: List<String> = emptyList(),
 ) {
     fun element(id: Int): ScreenElement? = elements.getOrNull(id - 1)?.takeIf { it.id == id } ?: elements.firstOrNull { it.id == id }
 }
@@ -177,7 +181,9 @@ object ScreenFormat {
         val textNodes = input.windows.sumOf { w -> w.root?.let { count(it, w, -1) } ?: 0 }
         val lines = mutableListOf<Line>()
         val windows = input.windows.filter { it.root != null }
+        var nativeWindowPackage = input.packageName
         for ((index, window) in windows.withIndex()) {
+            if (window.packageName != nativeWindowPackage) nativeWindowPackage = null
             val items = flatten(window.root!!, window, null).sortedWith(compareBy({ it.node.bounds.top }, { it.node.bounds.left }))
             if (index < windows.size - 1) {
                 if (items.isEmpty()) continue
@@ -219,7 +225,7 @@ object ScreenFormat {
         }
 
         // Ids in reading order.
-        val ids = HashMap<Item, Int>()
+        val ids = LinkedHashMap<Item, Int>()
         var next = 1
         for (line in kept) for (item in line.items()) ids[item] = next++
         val count = next - 1
@@ -252,11 +258,25 @@ object ScreenFormat {
         }
 
         val identityCounts = lines.flatMap { it.items() }.groupingBy { it.dispatchIdentity() }.eachCount()
-        val elements = ids.entries.sortedBy { it.value }.map { (item, id) ->
+        val companionTexts = mutableListOf<String>()
+        val elements = ids.entries.map { (item, id) ->
             val listItem = item.list
             val parentItem = item.parent
-            item.toElement(id, listItem?.let { ids[it] }, parentItem?.let { ids[it] }, keyOf[item]!!,
+            val element = item.toElement(id, listItem?.let { ids[it] }, parentItem?.let { ids[it] }, keyOf[item]!!,
                 identityCounts.getValue(item.dispatchIdentity()), input.captureComplete, labelCap)
+            if (!toolHints) {
+                if (element.label.isNotBlank()) companionTexts += element.label
+                // Only complete children inside the rendered prefix can be independent terms.
+                val visible = element.label.length - if (item.label.length > labelCap) 1 else 0
+                var start = 0
+                for (part in item.labelParts) {
+                    if (start + part.length > visible) break
+                    companionTexts += part
+                    start += part.length + " · ".length
+                }
+                element.value?.takeIf { it.isNotBlank() }?.let { companionTexts += clip(it, labelCap) }
+            }
+            element
         }
         for (line in lines) for (item in line.items()) {
             val node = checkNotNull(nativeIds[item.node])
@@ -266,10 +286,14 @@ object ScreenFormat {
                 nativeRead.element(id, node, item.observedValue())
                 for (source in item.directSources)
                     nativeRead.value(checkNotNull(nativeIds[source]), observedOwnValue(source))
+                item.labelSource?.takeUnless { it === item.node }?.let { source ->
+                    observedLabelValue(source)?.let { value -> nativeRead.value(checkNotNull(nativeIds[source]), value) }
+                }
             }
         }
         return FormattedScreen(header.toString(), elements, textNodes, poor, keyOf.values.toSet(), hidden,
-            nativeRead = nativeRead.build().takeUnless { input.unreadable })
+            nativeRead = nativeRead.build().takeUnless { input.unreadable }, nativeWindowPackage = nativeWindowPackage,
+            companionElementTexts = companionTexts)
     }
 
     /** All elements of [windows] (no budget, no ids), for matching a fingerprint or reading a list. */
@@ -300,22 +324,32 @@ object ScreenFormat {
         return out
     }
 
-    /**
-     * The list [fingerprint] names, in a newer capture. Scrolling a list can move it (a
-     * collapsing app bar above it shrinks or grows), so besides an exact match this takes the
-     * list with the same window and identity (class, id, description) that overlaps
-     * [lastBounds] the most.
-     */
-    fun followList(elements: List<IndexedElement>, fingerprint: String, lastBounds: Box): IndexedElement? {
-        elements.firstOrNull { it.fingerprint == fingerprint }?.let { return it }
-        val parts = fingerprint.split('|', limit = 3)
-        if (parts.size < 3) return null
-        return elements.asSequence()
-            .filter { it.kind == ElementKind.LIST }
-            .filter { val p = it.fingerprint.split('|', limit = 3); p.size == 3 && p[0] == parts[0] && p[2] == parts[2] }
-            .map { it to it.bounds.intersect(lastBounds).area }
-            .filter { it.second > 0 }
-            .maxByOrNull { it.second }?.first
+    /** A prior list number is local to the package and window that supplied its row. */
+    internal fun hasListSource(windows: List<UiWindow>, original: ScreenElement): Boolean =
+        !original.packageName.isNullOrBlank() && windows.singleOrNull { it.id == original.windowId }?.packageName == original.packageName
+
+    /** Follow the last verified container across collection pages, including peers hidden by the text budget. */
+    internal class ListFollower(first: IndexedElement, index: List<IndexedElement>, complete: Boolean) {
+        private var previous = first
+        private var lastComplete = complete
+        private var lastCount = index.count { it.element.packageName == first.element.packageName &&
+            it.element.dispatchIdentity == first.element.dispatchIdentity }
+
+        fun follow(index: List<IndexedElement>, complete: Boolean): IndexedElement? {
+            val source = previous.element.packageName?.takeIf { it.isNotBlank() } ?: return null
+            val identity = previous.element.dispatchIdentity ?: return null
+            // A distinct list may occupy the old bounds as the single original container moves.
+            val lists = index.filter { it.element.packageName == source && it.element.dispatchIdentity == identity }
+            val result = DispatchTargetMatch.resolve(identity, previous.bounds, lists, lastCount, lastComplete, complete,
+                identity = { it.element.dispatchIdentity }, bounds = { it.bounds },
+                exact = { it.fingerprint == previous.fingerprint })
+            val found = (result as? DispatchTargetMatch.Result.Found)?.target ?: return null
+            if (found.bounds != previous.bounds && found.bounds.intersect(previous.bounds).area <= 0) return null
+            previous = found
+            lastCount = lists.size
+            lastComplete = complete
+            return found
+        }
     }
 
     // ---- flattening -------------------------------------------------------------------------
@@ -336,6 +370,9 @@ object ScreenFormat {
         val horizontal: Boolean = false,
         /** Actual nodes supplying this row's aggregated text or absorbed check state. */
         val directSources: List<UiNode> = emptyList(),
+        /** Own label or a child's label absorbed independently of its checked state. */
+        val labelSource: UiNode? = null,
+        val labelParts: List<String> = emptyList(),
     ) {
         var list: Item? = null
         var parent: Item? = null
@@ -413,6 +450,14 @@ object ScreenFormat {
     }
 
     private fun actionable(n: UiNode) = n.clickable || n.longClickable || n.checkable
+
+    private fun observedLabelValue(node: UiNode): NativeReadObservation.Value? {
+        if (node.editable) return null
+        val text = clean(node.text)
+        if (node.password && text != null) return null
+        val label = text ?: clean(node.desc) ?: clean(node.hint) ?: idTail(node.viewId) ?: return null
+        return NativeReadObservation.Value("main-absorbed-label-v1", NativeReadObservation.digestFields(listOf(label)))
+    }
 
     private fun observedOwnValue(node: UiNode, secret: Boolean = false): NativeReadObservation.Value {
         // Direct facts stay separate from values assembled from a possibly incomplete subtree.
@@ -526,7 +571,9 @@ object ScreenFormat {
         // A row with one non-clickable switch / checkbox inside reads as that switch (Settings rows).
         var checkNode: UiNode? = if (node.checkable) node else null
         var checkRole: String? = null
+        var absorbedLabelSource: UiNode? = null
         val checks = subs.filter { it.kind == ElementKind.ITEM && it.node.checkable && !it.node.clickable && it.subs.isEmpty() }
+        var checkParts = emptyList<String>()
         if (checks.size == 1) {
             val check = checks[0]
             subs.remove(check)
@@ -535,6 +582,8 @@ object ScreenFormat {
             if (check.label.isNotEmpty() && check.label !in texts) {
                 texts += check.label
                 textSources += check.directSources
+                absorbedLabelSource = check.labelSource?.takeUnless { it === checkNode }
+                checkParts = check.labelParts
             }
         }
 
@@ -574,8 +623,16 @@ object ScreenFormat {
         // l10n:keep model screen format
         if (!node.enabled) states += "不可用"
         val sources = (if (own == null) textSources else emptyList()) + listOfNotNull(check.takeUnless { it === node })
+        // The absorbed check's label was appended last. Preserve its original child boundaries.
+        val parts = when {
+            own != null -> emptyList()
+            checkParts.isNotEmpty() -> merged.dropLast(1) + checkParts
+            merged.size > 1 -> merged
+            else -> emptyList()
+        }
         val item = Item(node, window, ElementKind.ITEM, role, label ?: "", states, null, subs, check?.checked, false,
-            directSources = sources)
+            directSources = sources, labelSource = if (own != null || merged.isEmpty()) node else absorbedLabelSource,
+            labelParts = parts)
         return listOf(item)
     }
 
@@ -766,10 +823,7 @@ object ScreenFormat {
 
     fun clip(value: String, cap: Int): String {
         if (value.length <= cap) return value
-        var end = cap - 1
-        if (end > 0 &&
-            value[end - 1].isHighSurrogate() && value[end].isLowSurrogate()) end--
-        return value.take(end) + "…"
+        return screenTextPrefix(value, cap - 1) + "…"
     }
 
     fun idTail(viewId: String?): String? = viewId?.substringAfterLast(":id/")?.substringAfterLast('/')?.takeIf { it.isNotBlank() }

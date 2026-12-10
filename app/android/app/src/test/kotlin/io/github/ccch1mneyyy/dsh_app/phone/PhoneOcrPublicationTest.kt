@@ -20,7 +20,8 @@ class PhoneOcrPublicationTest {
     private class Fixture(val which: PhoneScreen, value: String = CARD,
                           val publicImage: Boolean = true, nativeValue: String = "Native",
                           redactionSucceeded: Boolean = true, val candidate: Boolean = true,
-                          val nativeComplete: Boolean = false, val freshReadIds: Boolean = false) : AutoCloseable {
+                          val nativeComplete: Boolean = false, val freshReadIds: Boolean = false,
+                          val returnPreviousRaw: Boolean = false) : AutoCloseable {
         var id = "${which.prefix}1"
             private set
         val tasks = PhoneTasks()
@@ -44,6 +45,7 @@ class PhoneOcrPublicationTest {
             poorTree = true, image = bytes.takeIf { publicImage }, imageMime = "image/jpeg".takeIf { publicImage },
             readPackages = setOf(PKG), imageReadPackages = setOf(PKG)), native.text)
         var policy = PhonePolicies(confirmMode = ConfirmMode.ALWAYS, denyPackages = emptyList())
+        var readPolicy: () -> PhonePolicies = { policy }
         var onFrame: () -> Unit = {}
         var reads = 0
         var sends = 0
@@ -51,11 +53,13 @@ class PhoneOcrPublicationTest {
         var rejects = 0
         var acquisitions = 0
         var waits = 0
+        private var previousRaw: RuntimeFrame? = null
         val physical = object : PhoneDriver {
             override val screen = which
             override fun availability() = Availability(true)
             override fun observe(detail: Boolean, image: Boolean): ScreenSnapshot {
                 if (freshReadIds && reads > 0) {
+                    if (returnPreviousRaw) previousRaw = runtimeFrame(id)
                     id = "${which.prefix}${reads + 1}"
                     val nativeText = native.text.replaceFirst("屏幕 ${which.prefix}1", "屏幕 $id")
                     next = ocr.publish(next.copy(id = id, text = nativeText + "\n" + ocr.text), nativeText)
@@ -72,7 +76,7 @@ class PhoneOcrPublicationTest {
                 return next
             }
             override fun runtimeFrame(screenId: String): RuntimeFrame? {
-                if (screenId != id) return null
+                if (screenId != id) return previousRaw?.takeIf { it.snapshot.id == screenId }
                 onFrame()
                 return RuntimeFrame(next, ocr.appendTo(native, next.text), emptyList(), nativeComplete)
             }
@@ -112,7 +116,7 @@ class PhoneOcrPublicationTest {
         }
         val core = PhoneCore(object : PhoneEnv {
             override fun enabled() = true
-            override fun policies() = policy
+            override fun policies() = readPolicy()
             override fun isLocked() = false
             override fun gate(): UserGate? = null
             override fun driver(screen: PhoneScreen): PhoneDriver? {
@@ -138,9 +142,9 @@ class PhoneOcrPublicationTest {
             mapOf("screen" to which.name.lowercase(), "steps" to listOf(
                 mapOf("do" to "read", "expect" to condition, "timeout_ms" to 1),
                 mapOf("do" to "read"))))
-        fun cachedFrame(): RuntimeFrame? = PhoneCore::class.java.getDeclaredMethod(
+        fun cachedFrame(screenId: String = id): RuntimeFrame? = PhoneCore::class.java.getDeclaredMethod(
             "cachedFrame", PhoneTasks.Owner::class.java, String::class.java).apply { isAccessible = true }
-            .invoke(core, checkNotNull(tasks.activeOwner()), id) as RuntimeFrame?
+            .invoke(core, checkNotNull(tasks.activeOwner()), screenId) as RuntimeFrame?
         override fun close() { core.worker.shutdown() }
     }
 
@@ -166,6 +170,35 @@ class PhoneOcrPublicationTest {
 
     @Test fun sameFrameMaskedCardKeepsImageNumberAndAcceptance() = retained(CARD, "«银行卡")
     @Test fun sameFrameMaskedIdKeepsImageNumberAndAcceptance() = retained(ID, "«身份证")
+
+    @Test fun advancingThePublicWindowKeepsOnlyNativeFactsFromTheEarlierOcrScreen() {
+        for (which in PhoneScreen.entries) for (driverRetainsRaw in listOf(false, true)) {
+            Fixture(which, freshReadIds = true, returnPreviousRaw = driverRetainsRaw).use { f ->
+                assertFalse(f.read().isError)
+                val first = f.id
+                assertSame(f.bytes, checkNotNull(f.cachedFrame()).snapshot.image)
+                assertNotNull(checkNotNull(f.cachedFrame()).snapshot.ocrPublication)
+                assertFalse(f.read().isError)
+                val old = checkNotNull(f.cachedFrame(first))
+                assertEquals(first, old.snapshot.id)
+                assertEquals("Native", old.formatted.element(1)?.label)
+                assertNull(old.formatted.element(2))
+                assertTrue(old.formatted.readOnlyOcrTexts.isEmpty())
+                assertTrue(old.unpublishedOcrTexts.isEmpty())
+                assertNull(old.snapshot.ocrPublication)
+                assertNull(old.snapshot.image)
+                assertNull(old.snapshot.focus)
+                assertTrue(old.snapshot.imageReadPackages.isEmpty())
+                assertFalse("Continue" in old.snapshot.text)
+                val now = checkNotNull(f.cachedFrame())
+                assertNotEquals(first, now.snapshot.id)
+                assertSame(f.bytes, now.snapshot.image)
+                assertNotNull(now.snapshot.ocrPublication)
+                assertNotNull(now.formatted.element(2)?.coordinate)
+                assertEquals(2, f.reads)
+            }
+        }
+    }
 
     @Test fun deliberateTextOnlyCandidateRetainsItsOriginalAuthority() {
         for (which in PhoneScreen.entries) Fixture(which, publicImage = false).use { f ->
@@ -238,6 +271,46 @@ class PhoneOcrPublicationTest {
             assertNull(shown.image); assertReadOnly(shown.text)
             assertTrue(shown.text.contains("Continue")); assertFalse(f.candidateAccepted())
             assertEquals(0, f.sends)
+        }
+    }
+
+    @Test fun withdrawingTheOcrProjectionBeforeDeliveryCannotVerifyAnEarlierWrite() {
+        for (which in PhoneScreen.entries) {
+            var sawLateWithdrawal = false
+            fun observe(cut: Int): Int = Fixture(which, nativeComplete = true).use { f ->
+                val imageSource = "example.image"
+                f.next = f.next.copy(imageReadPackages = setOf(imageSource))
+                assertFalse(f.read().isError)
+                val owner = checkNotNull(f.tasks.activeOwner())
+                val args = mapOf("screen" to which.name.lowercase(), "steps" to listOf(
+                    mapOf("do" to "read", "expect" to mapOf("exists" to mapOf("text" to "Continue")))))
+                val call = when (val prepared = f.core.prepareCall(PhoneToolCatalog.RUN, args, owner)) {
+                    is Either.Right -> prepared.value
+                    is Either.Left -> error(prepared.value.text)
+                }
+                call.operatorObservationOnly = true
+                var observed = false
+                var reads = 0
+                f.onFrame = { observed = true }
+                f.readPolicy = {
+                    if (observed && ++reads >= cut) f.policy.copy(denyPackages = listOf(imageSource)) else f.policy
+                }
+                val out = f.core.call(call, f.core.worker)
+                val plan = checkNotNull(out.nativePlanResult)
+                val confirmed = PhoneOperatorBridge.output(out, "observeForVerification")["postScreenConfirmed"] == true
+                if (cut == Int.MAX_VALUE) {
+                    assertEquals(PlanOutcome.DONE, plan.outcome)
+                    assertTrue(confirmed)
+                } else if (plan.outcome == PlanOutcome.DONE && "[2] 文字区域" !in plan.screen.orEmpty()) {
+                    sawLateWithdrawal = true
+                    assertFalse("A withdrawn numbered OCR target cannot verify another write", confirmed)
+                }
+                assertEquals(0, f.sends)
+                reads
+            }
+            val policyReads = observe(Int.MAX_VALUE)
+            for (cut in 1..policyReads) observe(cut)
+            assertTrue("Expected a final-publication withdrawal on $which", sawLateWithdrawal)
         }
     }
 

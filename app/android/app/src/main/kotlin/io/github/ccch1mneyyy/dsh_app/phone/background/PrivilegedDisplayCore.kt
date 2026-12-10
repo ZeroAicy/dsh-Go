@@ -11,7 +11,6 @@ package io.github.ccch1mneyyy.dsh_app.phone.background
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.app.ActivityOptions
-import android.app.KeyguardManager
 import android.app.PendingIntent
 import android.app.UiAutomation
 import android.content.ComponentName
@@ -44,6 +43,7 @@ import io.github.ccch1mneyyy.dsh_app.phone.TargetInfo
 import io.github.ccch1mneyyy.dsh_app.phone.WriteKind
 import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillClippedSources
 import io.github.ccch1mneyyy.dsh_app.phone.ActionDeadline
+import io.github.ccch1mneyyy.dsh_app.phone.PreparedInputFocus
 import android.text.InputType
 import android.util.SparseArray
 import android.view.Display
@@ -98,7 +98,6 @@ class PrivilegedDisplayCore internal constructor(
     }
     private val displays by lazy { privileged.getSystemService(DisplayManager::class.java) }
     private val activities by lazy { privileged.getSystemService(ActivityManager::class.java) }
-    private val keyguard by lazy { privileged.getSystemService(KeyguardManager::class.java) }
     private val taskDisplayIdField by lazy {
         runCatching { ActivityManager.RunningTaskInfo::class.java.getField("displayId") }.getOrNull()
     }
@@ -116,6 +115,7 @@ class PrivilegedDisplayCore internal constructor(
     private var height = 0
     private val released = AtomicBoolean(false)
     private var strictOwner = hosted != null
+    private val handoff = OwnedTaskHandoff()
     private var targetSequence: SelfCheckTargetSequence? = hosted?.target?.let { SelfCheckTargetSequence(it.owner, it.run, it.c2) }
     private var targetSnapshot: TargetSnapshot? = null
     private var targetMain: SelfCheckMainSamples? = if (hosted?.target?.c2 == true) SelfCheckMainSamples(::readMainVector, ::readGlobalFocus) else null
@@ -135,17 +135,17 @@ class PrivilegedDisplayCore internal constructor(
     }
     private val rootTaskInfoType by lazy { Class.forName("android.app.ActivityTaskManager\$RootTaskInfo") }
 
-    private fun rootTaskInfos(displayId: Int): List<Any> {
+    private fun rootTaskInfos(displayId: Int, allowRemoved: Boolean = true): List<Any> {
         val result = try {
             rootTasksMethod.invoke(taskManager, displayId) as? List<*> ?: throw Fault("releaseQueryFailed")
         } catch (error: InvocationTargetException) {
             // A virtual display ATMS has already forgotten is an empty task scope, not a failed
             // query. The default display must stay readable, and permission/transport failures
             // keep their stable releaseQueryFailed code.
-            if (displayId != Display.DEFAULT_DISPLAY && error.cause is IllegalArgumentException) return emptyList()
+            if (allowRemoved && displayId != Display.DEFAULT_DISPLAY && error.cause is IllegalArgumentException) return emptyList()
             throw Fault("releaseQueryFailed")
         } catch (_: IllegalArgumentException) {
-            if (displayId != Display.DEFAULT_DISPLAY) return emptyList()
+            if (allowRemoved && displayId != Display.DEFAULT_DISPLAY) return emptyList()
             throw Fault("releaseQueryFailed")
         }
         if (result.any { !rootTaskInfoType.isInstance(it) }) throw Fault("releaseQueryFailed")
@@ -185,6 +185,11 @@ class PrivilegedDisplayCore internal constructor(
                     request.get(Proto.LOCAL_DISMISS))) throw Fault("invalidArguments")
             if (!BackgroundRuntime.validRequest(op, request.containsKey(Proto.RUNTIME_WAIT),
                     request.get(Proto.RUNTIME_WAIT))) throw Fault("invalidArguments")
+            if (!BackgroundObserveTarget.validRequest(op, request.containsKey(Proto.OBSERVE_TARGET_VERSION),
+                    request::get)) throw Fault("invalidArguments")
+            if (request.containsKey(Proto.REQUIRE_PREPARED_FOCUS) &&
+                (op != Proto.OP_TEXT || request.get(Proto.REQUIRE_PREPARED_FOCUS) !is Boolean))
+                throw Fault("invalidArguments")
             if (op == Proto.OP_PROBE) {
                 response.putBoolean(Proto.OK, true)
                 response.putInt(Proto.UID, Process.myUid())
@@ -196,6 +201,7 @@ class PrivilegedDisplayCore internal constructor(
                 response.putInt(Proto.AFTER_LOCAL_VISUAL, 1)
                 response.putInt(Proto.REPLAY_NAVIGATION, 1)
                 response.putInt(Proto.RUNTIME_WAIT, 1)
+                response.putInt(Proto.OBSERVE_TARGET_VERSION, 1)
                 // Protocol facts of this APK, not device checks: a device that cannot do something
                 // reports it from the real operation, with its own error code.
                 response.putInt(Proto.RELEASE_RECEIPT, 1)
@@ -266,6 +272,7 @@ class PrivilegedDisplayCore internal constructor(
             if (e is TargetReply) response.putAll(e.frame)
             response.putBoolean(Proto.OK, false)
             if (e is ActionDeadline.Reached) response.putBoolean(Proto.ACTION_ATTEMPTED, e.actionAttempted)
+            if (e is Fault && e.code == "inputNotDispatched") response.putBoolean(Proto.ACTION_ATTEMPTED, false)
             response.putString(Proto.ERROR, failureCode(e))
             (e as? Fault)?.shown?.let { response.putString(Proto.FG_PKG, it) }
             val detail = if (targetReply) null else if (selfCheckReply) (e as? InputProbe.Failure)?.observation?.encode() else failureDetail(e)
@@ -332,6 +339,12 @@ class PrivilegedDisplayCore internal constructor(
             }
             return
         }
+        if (op == Proto.OP_HANDOFF_TO_MAIN) {
+            if (hosted == null || hosted.maintenance || owner != ownerId ||
+                request.keySet() != setOf(Proto.OP, Proto.OWNER)) throw Fault("invalidArguments")
+            handoffToMain(response)
+            return
+        }
         requireTreeReady()
         if (selfCheckOwner || targetSequence != null) throw Fault("identityChanged")
         if (op == Proto.OP_REPLAY_NAVIGATION && hosted == null)
@@ -350,7 +363,7 @@ class PrivilegedDisplayCore internal constructor(
         }
         if (strictOwner && displayApiReleased) throw Fault("releasePending")
         if (strictOwner && (readerAllocationUncertain || display == null && (displayCreationAttempted || reader != null || pendingReader != null))) throw Fault("releaseUnconfirmed")
-        if (keyguard?.isKeyguardLocked == true) throw Fault("locked")
+        if (isKeyguardLocked()) throw Fault("locked")
         val pkg = request.getString(Proto.PKG).orEmpty()
         if (!PACKAGE.matches(pkg)) throw Fault("invalidArguments")
         val opening = op == Proto.OP_CREATE || op == Proto.OP_LAUNCH
@@ -389,7 +402,7 @@ class PrivilegedDisplayCore internal constructor(
         when (op) {
             Proto.OP_CREATE, Proto.OP_LAUNCH -> {
                 // A task keeps the screen it opened first; its driver always asks for the same viewport.
-                if (display == null) createDisplay(request, actionDeadline = actionDeadline)
+                if (display == null) createDisplay(request, BackgroundDisplayPurpose.TASK, actionDeadline)
                 response.putInt(Proto.DISPLAY_ID, displayId())
                 launchPackage(pkg, checkNotNull(launch), actionDeadline)
                 sleepChecked(300)
@@ -397,7 +410,10 @@ class PrivilegedDisplayCore internal constructor(
                     detail = request.getBoolean(Proto.DETAIL), localVisual = localVisual)
             }
             // A read never refuses over which app is on top: it reports what is there.
-            Proto.OP_OBSERVE -> observe(openedPackage(request, pkg), request.getBoolean(Proto.WANT_IMAGE), response, requireTree = true, detail = request.getBoolean(Proto.DETAIL), localVisual = localVisual, coordinates = request.containsKey(Proto.BACKGROUND_COORDINATES))
+            Proto.OP_OBSERVE -> observe(openedPackage(request, pkg), request.getBoolean(Proto.WANT_IMAGE), response,
+                requireTree = true, detail = request.getBoolean(Proto.DETAIL), localVisual = localVisual,
+                coordinates = request.containsKey(Proto.BACKGROUND_COORDINATES),
+                targetRequest = request.takeIf { it.containsKey(Proto.OBSERVE_TARGET_VERSION) })
             Proto.OP_COORDINATE -> coordinate(pkg, expected?.uid, request, response, actionDeadline)
             Proto.OP_TAP -> {
                 beforeIdentity = requireShown(pkg, expected?.uid, reportIdentity = captureBefore)
@@ -416,7 +432,7 @@ class PrivilegedDisplayCore internal constructor(
                     visualObservation?.changeFrom(previousVisual, SystemClock.uptimeMillis()) ?: "unavailable")
             }
             Proto.OP_KEY -> {
-                requireShown(pkg, expected?.uid)
+                requireShown(pkg, expected?.uid, beforeKeyReply = response)
                 globalKey(request.getString(Proto.DIR), actionDeadline)
                 waitAfterAction(request)
                 observeAfterAction(pkg, request, response)
@@ -491,14 +507,14 @@ class PrivilegedDisplayCore internal constructor(
         if (owner != parsed.owner || !strictOwner || selfCheckOwner) throw Fault("identityChanged")
         sequence.enter(parsed)?.let { throw Fault(it) }
         if (Build.VERSION.SDK_INT < 34) throw Fault("targetUnavailable")
-        if (keyguard?.isKeyguardLocked == true) throw Fault("locked")
+        if (isKeyguardLocked()) throw Fault("locked")
         when (parsed.step) {
             SelfCheckTargetRequest.Step.CREATE -> {
                 targetMain?.sample(SelfCheckMainSamples.Slot.BEFORE_CREATE)?.let { writeMainSample(it, response) }
                 // Fixed ordinary-display flags, not B's Presentation path. Never launches here.
                 createDisplay(Bundle().apply {
                     putInt(Proto.SHORT_SIDE, 720); putInt(Proto.ASPECT_W, 9); putInt(Proto.ASPECT_H, 20)
-                })
+                }, BackgroundDisplayPurpose.TARGET_SELF_CHECK)
                 val actual = display?.display ?: throw Fault("displayMissing")
                 if (!actual.isValid || actual.displayId <= Display.DEFAULT_DISPLAY) throw Fault("displayUnsupported")
                 response.putInt(Proto.DISPLAY_ID, actual.displayId)
@@ -531,6 +547,67 @@ class PrivilegedDisplayCore internal constructor(
             SelfCheckTargetRequest.Step.CAPTURE, SelfCheckTargetRequest.Step.CONTINUITY -> targetFrame(parsed.run, sequence.framePhase, response)
         }
         sequence.complete(parsed.step)
+    }
+
+    private fun handoffToMain(response: Bundle) {
+        val source = display?.display
+        val result = if (source == null || source.displayId <= Display.DEFAULT_DISPLAY || !source.isValid ||
+            displayApiReleased || Build.VERSION.SDK_INT < 34 || isKeyguardLocked())
+            handoff.unavailable()
+        else handoff.transfer(
+            current = { handoffRoot(source.displayId) },
+            move = { task ->
+                try {
+                    Class.forName("android.app.IActivityTaskManager")
+                        .getMethod("moveRootTaskToDisplay", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                        .invoke(taskManager, task.id, Display.DEFAULT_DISPLAY)
+                    true
+                } catch (e: InvocationTargetException) {
+                    if (e.cause is SecurityException) false else throw e
+                } catch (_: ReflectiveOperationException) { false }
+                catch (_: SecurityException) { false }
+            },
+            onMain = { task ->
+                val match = rootTaskInfos(Display.DEFAULT_DISPLAY, allowRemoved = false).singleOrNull { row ->
+                    rootTaskInfoType.getField("displayId").getInt(row) == Display.DEFAULT_DISPLAY &&
+                        rootTaskInfoType.getField("taskId").getInt(row) == task.id &&
+                        rootTaskInfoType.getField("userId").getInt(row) == task.user &&
+                        rootTaskInfoType.getField("token").get(row) == task.token
+                }
+                if (match == null) null else {
+                    val focused = runCatching { readGlobalFocus() }.getOrNull()
+                    val pkg = (rootTaskInfoType.getField("topActivity").get(match) as? ComponentName)?.packageName
+                    val onTop = handoffRootIsLeaf(match, task.id, task.user) &&
+                        focused?.display == Display.DEFAULT_DISPLAY && focused.task == task.id &&
+                        rootTaskInfoType.getField("isVisible").getBoolean(match) &&
+                        rootTaskInfoType.getField("isFocused").getBoolean(match)
+                    BackgroundTaskHandoff(HandoffMoveState.MOVED, pkg?.takeIf { onTop && it == task.packageName })
+                }
+            })
+        response.putString(Proto.HANDOFF_STATE, result.state.wire)
+        result.packageName?.let { response.putString(Proto.FG_PKG, it) }
+    }
+
+    private fun handoffRoot(id: Int): OwnedTaskHandoff.Root? {
+        val rows = rootTaskInfos(id, allowRemoved = false)
+        val row = rows.singleOrNull { rootTaskInfoType.getField("isFocused").getBoolean(it) } ?: return null
+        if (rootTaskInfoType.getField("displayId").getInt(row) != id ||
+            !rootTaskInfoType.getField("isVisible").getBoolean(row)) return null
+        val task = rootTaskInfoType.getField("taskId").getInt(row)
+        val user = rootTaskInfoType.getField("userId").getInt(row)
+        val pkg = (rootTaskInfoType.getField("topActivity").get(row) as? ComponentName)?.packageName
+        if (task < 0 || user < 0 || pkg == null || !PACKAGE.matches(pkg) ||
+            !handoffRootIsLeaf(row, task, user)) return null
+        // WindowContainerToken equality uses the actual Binder identity, including across queries.
+        val token = rootTaskInfoType.getField("token").get(row) ?: return null
+        return OwnedTaskHandoff.Root(task, user, pkg, token)
+    }
+
+    /** Moving a group root would take its other applications or profiles to the main display too. */
+    private fun handoffRootIsLeaf(row: Any, task: Int, user: Int): Boolean {
+        val ids = rootTaskInfoType.getField("childTaskIds").get(row) as? IntArray
+        val users = rootTaskInfoType.getField("childTaskUserIds").get(row) as? IntArray
+        return OwnedTaskHandoff.isSingleLeaf(task, user, ids, users)
     }
 
     private fun readMainVector(): List<SelfCheckMainSamples.Task>? {
@@ -670,7 +747,7 @@ class PrivilegedDisplayCore internal constructor(
         val actual = display?.display ?: throw Fault("displayMissing")
         if (!actual.isValid || actual.displayId <= Display.DEFAULT_DISPLAY || targetSequence == null)
             throw Fault("targetChanged")
-        if (keyguard?.isKeyguardLocked == true) throw Fault("locked")
+        if (isKeyguardLocked()) throw Fault("locked")
         val rows = rootTasksMethod.invoke(taskManager, actual.displayId) as? List<*> ?: throw Fault("targetUnavailable")
         if (rows.any { !rootTaskInfoType.isInstance(it) }) throw Fault("targetUnavailable")
         if (rows.isEmpty()) throw Fault("targetUnavailable")
@@ -751,12 +828,12 @@ class PrivilegedDisplayCore internal constructor(
         displayCreationAttempted = false
         displayApiReleased = false
         visualObservation = null
-        if (keyguard?.isKeyguardLocked == true) throw Fault("locked")
+        if (isKeyguardLocked()) throw Fault("locked")
         createDisplay(Bundle().apply {
             putInt(Proto.SHORT_SIDE, 360)
             putInt(Proto.ASPECT_W, 9)
             putInt(Proto.ASPECT_H, 20)
-        }, probe = true)
+        }, BackgroundDisplayPurpose.INPUT_PROBE)
         val target = display?.display ?: throw Fault("displayMissing")
         if (target.displayId <= Display.DEFAULT_DISPLAY || !target.isValid) throw Fault("displayUnsupported")
         response.putBoolean(Proto.SELF_CHECK_DISPLAY_READY, true)
@@ -793,7 +870,7 @@ class PrivilegedDisplayCore internal constructor(
         return preset
     }
 
-    private fun createDisplay(request: Bundle, probe: Boolean = false, actionDeadline: ActionDeadline? = null) {
+    private fun createDisplay(request: Bundle, purpose: BackgroundDisplayPurpose, actionDeadline: ActionDeadline? = null) {
         val shortSide = request.getInt(Proto.SHORT_SIDE, 720).coerceIn(360, 1080)
         val aspectW = request.getInt(Proto.ASPECT_W, 9).coerceAtLeast(1)
         val aspectH = request.getInt(Proto.ASPECT_H, 20).coerceAtLeast(1)
@@ -810,17 +887,15 @@ class PrivilegedDisplayCore internal constructor(
             // Every flag must resolve; never silently make a focus-stealing display on an old ROM.
             // SECURE is deliberately not requested, so protected content stays protected.
             val flags = try {
-                FLAG_NAMES.fold(0) { bits, name ->
-                    bits or DisplayManager::class.java.getDeclaredField("VIRTUAL_DISPLAY_FLAG_$name").getInt(null)
+                purpose.flags { name ->
+                    DisplayManager::class.java.getDeclaredField("VIRTUAL_DISPLAY_FLAG_$name").getInt(null)
                 }
             } catch (_: ReflectiveOperationException) { throw Fault("displayUnsupported") }
-            // Presentation requires this flag for the gate's inert receiver. Actual tasks keep
-            // their existing display flags; this tests delivery, not every target app's policy.
             actionDeadline?.check()
             displayCreationAttempted = true
-            probeDisplay = probe
+            probeDisplay = purpose == BackgroundDisplayPurpose.INPUT_PROBE
             val vd = displays.createVirtualDisplay("dsh-background", w, h, 320, ir.surface,
-                flags or if (probe) DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION else 0)
+                flags)
             display = vd; reader = ir; pendingReader = null
             releasingDisplayId = vd.display.displayId
             if (vd.display.displayId <= Display.DEFAULT_DISPLAY) throw Fault("displayUnsupported")
@@ -838,15 +913,20 @@ class PrivilegedDisplayCore internal constructor(
         }
     }
 
-    private fun resolveLaunch(pkg: String, expected: PhoneAppIdentity?): Intent {
+    private data class OpenTarget(val intent: Intent?, val uid: Int)
+
+    private fun resolveLaunch(pkg: String, expected: PhoneAppIdentity?): OpenTarget {
         val pm = privileged.packageManager
-        val intent = runCatching { pm.getLaunchIntentForPackage(pkg) }.getOrNull() ?: throw Fault("notLaunchable")
-        // Another install of the same package (another user's copy, a reinstall) is a different app.
-        // An unreadable resolution is not evidence of that: the launch goes ahead.
-        val actual = if (expected == null) null else runCatching { pm.resolveActivity(intent, 0)?.activityInfo }.getOrNull()
-        if (actual != null && !TargetIdentity.matches(checkNotNull(expected), actual.packageName, actual.applicationInfo.uid))
-            throw Fault("targetIdentityChanged")
-        return intent
+        val intent = runCatching { pm.getLaunchIntentForPackage(pkg) }.getOrNull()
+        if (intent == null && display == null) throw Fault("notLaunchable")
+        val activity = intent?.let { runCatching { pm.resolveActivity(it, 0)?.activityInfo }.getOrNull() }
+        if (activity != null && activity.packageName != pkg) throw Fault("targetIdentityChanged")
+        // Resolve the installation in the launch context's user, independently of the caller's saved UID.
+        val uid = activity?.applicationInfo?.uid ?: runCatching { pm.getApplicationInfo(pkg, 0).uid }.getOrNull()
+            ?: throw Fault(if (intent == null) "notLaunchable" else "launchUnconfirmed")
+        if (uid < 0) throw Fault("launchUnconfirmed")
+        if (expected != null && !TargetIdentity.matches(expected, pkg, uid)) throw Fault("targetIdentityChanged")
+        return OpenTarget(intent, uid)
     }
 
     /** The owned display's top task, from one running-task read; null with no display or no task. */
@@ -910,17 +990,95 @@ class PrivilegedDisplayCore internal constructor(
      * the model has not seen it yet: refused this once, naming what is there; a fresh read continues.
      * A uid that cannot be read is not compared.
      */
-    private fun requireShown(pkg: String, uid: Int?, reportIdentity: Boolean = false): PhoneAppIdentity? {
+    private fun requireShown(pkg: String, uid: Int?, reportIdentity: Boolean = false,
+                             beforeKeyReply: Bundle? = null): PhoneAppIdentity? {
         val task = foregroundTask()
         val shownPackage = task?.topActivity?.packageName
         val shownUid = if (uid == null || task == null) null else taskUid(task)
-        if (task == null || !TargetIdentity.sameApp(shownPackage, shownUid, PhoneAppIdentity(pkg, uid ?: 0)))
+        if (task == null || !TargetIdentity.sameApp(shownPackage, shownUid, PhoneAppIdentity(pkg, uid ?: 0))) {
+            // Only the standalone key preflight can prove no key event was injected.
+            beforeKeyReply?.putBoolean(Proto.ACTION_ATTEMPTED, false)
             throw Fault("foregroundChanged", shownPackage)
+        }
         return if (reportIdentity) TargetIdentity.shown(shownPackage, shownUid) else null
     }
 
-    private fun launchPackage(pkg: String, intent: Intent, actionDeadline: ActionDeadline?) {
+    /** Cross-check the leaf IDs of the owned display against its front-to-back running tasks. */
+    private fun existingOpenTask(displayId: Int, pkg: String, uid: Int): BackgroundOpenTasks.Found? {
+        try {
+            val users = mutableMapOf<Int, Int>()
+            for (root in rootTaskInfos(displayId, allowRemoved = false)) {
+                if (rootTaskInfoType.getField("displayId").getInt(root) != displayId) throw Fault("launchUnconfirmed")
+                val ids = rootTaskInfoType.getField("childTaskIds").get(root) as? IntArray ?: throw Fault("launchUnconfirmed")
+                val userIds = rootTaskInfoType.getField("childTaskUserIds").get(root) as? IntArray ?: throw Fault("launchUnconfirmed")
+                if (ids.size != userIds.size || ids.isEmpty() && rootTaskInfoType.getField("topActivity").get(root) != null)
+                    throw Fault("launchUnconfirmed")
+                for (i in ids.indices) {
+                    if (ids[i] < 0 || userIds[i] < 0 || users.put(ids[i], userIds[i]) != null)
+                        throw Fault("launchUnconfirmed")
+                }
+            }
+            if (users.isEmpty()) return null
+            val integer = Int::class.javaPrimitiveType
+            val bool = Boolean::class.javaPrimitiveType
+            val query = Class.forName("android.app.IActivityTaskManager").getMethod("getTasks", integer, bool, bool, integer)
+            val rows = query.invoke(taskManager, users.size + 1, false, false, displayId) as? List<*>
+                ?: throw Fault("launchUnconfirmed")
+            if (rows.size != users.size) throw Fault("launchUnconfirmed")
+            val displayField = taskDisplayIdField ?: throw Fault("launchUnconfirmed")
+            val targetUser = android.os.UserHandle::class.java.getMethod("getUserId", integer).invoke(null, uid) as Int
+            val taskType = ActivityManager.RunningTaskInfo::class.java
+            val userId = taskType.getField("userId")
+            val focused = taskType.getField("isFocused")
+            val visible = taskType.getField("isVisible")
+            val token = taskType.getField("token")
+            val tasks = rows.map { value ->
+                val task = value as? ActivityManager.RunningTaskInfo ?: throw Fault("launchUnconfirmed")
+                if (users[task.taskId] != userId.getInt(task)) throw Fault("launchUnconfirmed")
+                BackgroundOpenTasks.Row(task.taskId, displayField.getInt(task), task.baseActivity?.packageName,
+                    task.topActivity?.packageName, taskUid(task), focused.getBoolean(task), visible.getBoolean(task), token.get(task))
+            }
+            return when (val result = BackgroundOpenTasks.select(displayId, pkg, uid, targetUser, users, tasks)) {
+                is BackgroundOpenTasks.Found -> result
+                BackgroundOpenTasks.Absent -> null
+                BackgroundOpenTasks.IdentityChanged -> throw Fault("targetIdentityChanged")
+                BackgroundOpenTasks.Unconfirmed -> throw Fault("launchUnconfirmed")
+            }
+        } catch (_: ReflectiveOperationException) {
+            throw Fault("launchUnconfirmed")
+        } catch (error: Fault) {
+            if (error.code == "releaseQueryFailed") throw Fault("launchUnconfirmed")
+            throw error
+        }
+    }
+
+    private fun launchPackage(pkg: String, target: OpenTarget, actionDeadline: ActionDeadline?) {
         val display = this.display ?: throw Fault("displayMissing")
+        val id = display.display.displayId
+        if (!display.display.isValid || id <= Display.DEFAULT_DISPLAY) throw Fault("displayMissing")
+        val existing = existingOpenTask(id, pkg, target.uid)
+        if (existing != null) {
+            val current = existingOpenTask(id, pkg, target.uid)
+            if (current?.id != existing.id || current.token != existing.token) throw Fault("targetIdentityChanged")
+            resolveLaunch(pkg, PhoneAppIdentity(pkg, target.uid))
+            actionDeadline?.check()
+            if (!current.inFront) {
+                actionDeadline?.beforeAction()
+                try { activities.moveTaskToFront(current.id, 0) }
+                catch (_: SecurityException) { throw Fault("launchDenied") }
+                val until = SystemClock.uptimeMillis() + 4000
+                while (true) {
+                    actionDeadline?.check()
+                    val shown = existingOpenTask(id, pkg, target.uid)
+                    if (shown?.id != current.id || shown.token != current.token) throw Fault("launchUnconfirmed")
+                    if (shown.inFront) break
+                    if (SystemClock.uptimeMillis() >= until) throw Fault("launchUnconfirmed")
+                    sleepChecked(120)
+                }
+            }
+            return
+        }
+        val intent = target.intent ?: throw Fault("notLaunchable")
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
         val options = ActivityOptions.makeBasic().apply { launchDisplayId = display.display.displayId }
         // A shell/UserService is not an ActivityManager-attached app process: a PendingIntent
@@ -932,6 +1090,8 @@ class PrivilegedDisplayCore internal constructor(
                 PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE,
             )
             val launchOptions = options.toBundle()
+            if (existingOpenTask(id, pkg, target.uid) != null) throw Fault("launchUnconfirmed")
+            resolveLaunch(pkg, PhoneAppIdentity(pkg, target.uid))
             actionDeadline?.beforeAction()
             pending.send(privileged, 0, null, null, null, null, launchOptions)
         } catch (_: SecurityException) { throw Fault("launchDenied") }
@@ -941,7 +1101,14 @@ class PrivilegedDisplayCore internal constructor(
         // by the read that follows; only a screen still empty, or a target that went to another
         // display, means the open did not happen here.
         val deadline = SystemClock.uptimeMillis() + 4000
-        while (foregroundPackage() != pkg) {
+        while (true) {
+            val top = foregroundTask()
+            if (top?.topActivity?.packageName == pkg) {
+                // As in requireShown, a uid that cannot be read is not compared.
+                val uid = taskUid(top)
+                if (uid != null && uid != target.uid) throw Fault("targetIdentityChanged")
+                return
+            }
             if (SystemClock.uptimeMillis() >= deadline) {
                 if (foregroundTask() != null) return
                 val placement = taskRows()?.let { TargetIdentity.placement(pkg, display.display.displayId, it) }
@@ -989,6 +1156,15 @@ class PrivilegedDisplayCore internal constructor(
             val displayId = releasingDisplayId ?: throw Fault("releaseUnconfirmed")
             if (!displayApiReleased) {
                 val original = display ?: throw Fault("releaseUnconfirmed")
+                // The two-argument platform move is always ON_TOP. Ordinary teardown keeps a
+                // nonempty/unreadable task display owned, so releasing cannot steal focus or lose work.
+                if (!probeDisplay && !selfCheckOwner && targetSequence == null) {
+                    val empty = runCatching {
+                        original.display.isValid && original.display.displayId == displayId &&
+                            displayId > Display.DEFAULT_DISPLAY && rootTaskInfos(displayId, allowRemoved = false).isEmpty()
+                    }.getOrDefault(false)
+                    if (!empty) throw Fault("taskScreenRetained")
+                }
                 original.release()
                 displayApiReleased = true
             }
@@ -1068,9 +1244,19 @@ class PrivilegedDisplayCore internal constructor(
         response.putBundle(Proto.AFTER_VISUAL, after)
     }
 
+    private fun attachObserveTarget(result: BackgroundObserveTarget.Result, response: Bundle) {
+        for ((key, value) in BackgroundObserveTarget.encode(result)) when (value) {
+            is Int -> response.putInt(key, value)
+            is Boolean -> response.putBoolean(key, value)
+            is String -> response.putString(key, value)
+        }
+    }
+
     private fun observe(requested: String, wantImage: Boolean, response: Bundle, requireTree: Boolean = false, detail: Boolean = false,
                         localVisual: Boolean = false, coordinates: Boolean = false,
-                        coordinatePost: BackgroundCoordinateObservation? = null) {
+                        coordinatePost: BackgroundCoordinateObservation? = null, targetRequest: Bundle? = null) {
+        // Even an empty/protected observation carries a read-only result, never a write acknowledgement.
+        if (targetRequest != null) attachObserveTarget(BackgroundObserveTarget.Result.Missing, response)
         response.putInt(Proto.COORDINATE_SCOPE_VERSION, 1)
         response.putBoolean(Proto.COORDINATE_SCOPE_KNOWN, false)
         coordinateObservation = null
@@ -1171,6 +1357,12 @@ class PrivilegedDisplayCore internal constructor(
             emitElements(elements, response, dismissalContext = dismissalContext)
             response.putInt(Proto.ELEMENT_OVERFLOW, elements.size - response.getInt(Proto.COUNT))
             tree?.let { response.putBoolean(Proto.TREE_COMPLETE, it.complete) }
+        }
+        if (targetRequest != null) {
+            // Match the full copied native tree, including nodes omitted from the wire prefix.
+            val native = elements.mapIndexed { index, node -> targetElement(index + 1, node) }
+            attachObserveTarget(BackgroundObserveTarget.resolve(targetRequest::get, shown.packageName, shown.uid, native,
+                tree?.complete == true, response.getInt(Proto.COUNT)), response)
         }
         attachReadObservation(response, tree)
         // Only expose indices that survived the actual bounded output, never merely <=120.
@@ -1283,7 +1475,7 @@ class PrivilegedDisplayCore internal constructor(
         return payload
     }
 
-    private fun emitElements(elements: List<BgNode>, response: Bundle, count: Int = 120, detail: Boolean = false,
+    private fun emitElements(elements: List<BgNode>, response: Bundle, count: Int = BackgroundTree.COMPACT_ELEMENT_LIMIT, detail: Boolean = false,
                              dismissalContext: Boolean = false) {
         val capped = elements.take(count)
         val n = capped.size
@@ -1350,15 +1542,19 @@ class PrivilegedDisplayCore internal constructor(
             if (pendingReader != null || readerAllocationUncertain) throw Fault("releasePending")
             val vd = display ?: throw Fault("displayMissing")
             readerAllocationUncertain = true
-            val next = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-            pendingReader = next
-            readerAllocationUncertain = false // Register before setSurface or closing the previous reader can throw.
-            preview.readerChanged()
-            vd.surface = next.surface
-            reader?.close()
-            reader = next
-            pendingReader = null
-            next
+            try {
+                val next = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+                pendingReader = next
+                readerAllocationUncertain = false
+                vd.surface = next.surface
+                reader?.close()
+                reader = next
+                pendingReader = null
+                preview.readerChanged()
+                next
+            } finally {
+                if (pendingReader != null || readerAllocationUncertain) preview.observationUnavailable("captureFailed")
+            }
         }
         try {
             val deadline = SystemClock.uptimeMillis() + BackgroundFrameReadiness.CAPTURE_TIMEOUT_MS
@@ -1457,8 +1653,8 @@ class PrivilegedDisplayCore internal constructor(
             if (!enabled) stopPreview()
             else {
                 preview.configure(true)
-                if (keyguard?.isKeyguardLocked == true) preview.protect()
-                else preview.begin(SystemClock.uptimeMillis())?.let { ticket ->
+                if (isKeyguardLocked()) preview.protect()
+                else if (pendingReader == null && !readerAllocationUncertain) preview.begin(SystemClock.uptimeMillis())?.let { ticket ->
                     val worker = previewWorker.acquire()
                     if (worker == null) {
                         preview.finish(ticket)
@@ -1519,8 +1715,8 @@ class PrivilegedDisplayCore internal constructor(
             // A preview therefore cannot consume an Image from the reader an Agent is awaiting.
             if (!lock.tryLock()) return
             try {
-                if (!preview.current(ticket)) return
-                if (keyguard?.isKeyguardLocked == true) { preview.protect(); return }
+                if (!preview.current(ticket) || pendingReader != null || readerAllocationUncertain) return
+                if (isKeyguardLocked()) { preview.protect(); return }
                 val image = reader?.acquireLatestImage()
                 if (image != null) try {
                     val plane = image.planes.singleOrNull() ?: throw Fault("screenshotFailed")
@@ -1960,30 +2156,40 @@ class PrivilegedDisplayCore internal constructor(
         val literal = if (request.containsKey(Proto.DISPATCH_SELECTOR))
             (request.get(Proto.DISPATCH_SELECTOR) as? String)?.let(BackgroundDispatchTarget::selector)
                 ?: throw Fault("invalidArguments") else null
-        val matched = if (literal == null) BackgroundTargetMatch.resolve(request::get, elements, tree.complete) else {
+        fun outputFacts(): List<BackgroundRuntime.Fact> {
             // The selector sees the same bounded native prefix that its dispatch observation carries.
             val count = detailedElements(tree.elements, tree.complete).getInt(Proto.COUNT)
-            val facts = elements.take(count).mapIndexed { index, element ->
+            return elements.take(count).mapIndexed { index, element ->
                 val flags = tree.elements[index].flags
                 BackgroundRuntime.Fact(element, flags and Proto.FLAG_CLICKABLE != 0,
                     flags and Proto.FLAG_LONGCLICK != 0, flags and Proto.FLAG_FOCUSED != 0)
             }
-            BackgroundTargetMatch.literal(literal, facts, pkg, tree.complete, elements.size - count)
+        }
+        val matched = if (literal == null) BackgroundTargetMatch.resolve(request::get, elements, tree.complete) else {
+            val facts = outputFacts()
+            BackgroundTargetMatch.literal(literal, facts, pkg, tree.complete, elements.size - facts.size)
         }
         val selected = (matched as? DispatchTargetMatch.Result.Found<Element>)?.target ?: throw TargetReply(
             "targetMatchRefused", DispatchTargetMatch.refusal(matched,
                 literal?.text ?: request.getString(Proto.EXPECT_LABEL).orEmpty().ifEmpty { request.getString(Proto.EXPECT_ROLE).orEmpty() }),
             targetFrame(pkg, request, tree).apply {
+                putBoolean(Proto.DISPATCH_TARGET_MISSING, literal == null && matched == DispatchTargetMatch.Result.Missing &&
+                    BackgroundTargetMatch.expected(request::get) != null &&
+                    (request.get(Proto.EXPECT_MATCH_COUNT) as? Int)?.let { it > 0 } == true)
                 if (matched is DispatchTargetMatch.Result.Ambiguous) {
                     putBoolean(Proto.DISPATCH_TARGET_AMBIGUOUS, true)
                     if (matched.candidates.isNotEmpty())
                         putString(Proto.DISPATCH_TARGET_CANDIDATES, BackgroundDispatchTarget.candidates(matched.candidates))
                 }
             })
+        val observed = if (literal == null && tree.complete) {
+            val facts = outputFacts()
+            BackgroundTargetMatch.canonical(selected, facts, pkg, tree.complete, elements.size - facts.size)
+        } else selected
         tree.dispatchTargetId = selected.id
-        tree.dispatchSelectorRecordable = selected.selectorRecordable
-        tree.dispatchSelectorResolved = selected.selectorResolved
-        tree.dispatchSelectorResolvedRecordable = selected.selectorResolvedRecordable
+        tree.dispatchSelectorRecordable = observed.selectorRecordable
+        tree.dispatchSelectorResolved = observed.selectorResolved
+        tree.dispatchSelectorResolvedRecordable = observed.selectorResolvedRecordable
         return selected.id
     }
 
@@ -2131,7 +2337,7 @@ class PrivilegedDisplayCore internal constructor(
 
     private fun navigationIdentity(expected: PhoneAppIdentity, app: BackgroundNavigationProtocol.Installation): Map<String, String> {
         if (Thread.currentThread().isInterrupted) throw InterruptedException()
-        if (keyguard?.isKeyguardLocked == true) throw Fault("locked")
+        if (isKeyguardLocked()) throw Fault("locked")
         requireShown(expected.packageName, expected.uid)
         // A recorded route replays only on the exact install it was recorded on.
         val installed = io.github.ccch1mneyyy.dsh_app.phone.a11y.MarkorNavigation.installed(privileged)
@@ -2215,16 +2421,16 @@ class PrivilegedDisplayCore internal constructor(
         val dir = request.getString(Proto.DIR) ?: "down"
         val bounds = if (request.containsKey(Proto.ELEMENT)) {
             val target = resolveElement(pkg, request, onRead = onRead)
-            if (target.flags and Proto.FLAG_SCROLLABLE == 0) throw Fault("inputRejected")
+            if (target.flags and Proto.FLAG_SCROLLABLE == 0) throw Fault("inputNotDispatched")
             Rect(target.bounds).also {
-                if (!it.intersect(0, 0, width, height)) throw Fault("inputRejected")
+                if (!it.intersect(0, 0, width, height)) throw Fault("inputNotDispatched")
             }
         } else null
         val cx = bounds?.centerX() ?: (width / 2)
         val cy = bounds?.centerY() ?: (height / 2)
         val span = if (bounds == null) (if (dir == "left" || dir == "right") width else height) / 3 else
             (if (dir == "left" || dir == "right") bounds.width() else bounds.height()) / 3
-        if (bounds != null && span < 1) throw Fault("inputRejected")
+        if (bounds != null && span < 1) throw Fault("inputNotDispatched")
         val p = when (dir) {
             "up" -> intArrayOf(cx, cy - span, cx, cy + span)
             "down" -> intArrayOf(cx, cy + span, cx, cy - span)
@@ -2242,7 +2448,7 @@ class PrivilegedDisplayCore internal constructor(
             val lastX = SwipeGeometry.coordinate(p[0], p[2], steps - 1, steps)
             val lastY = SwipeGeometry.coordinate(p[1], p[3], steps - 1, steps)
             if (maxOf(kotlin.math.abs(lastX - p[0]), kotlin.math.abs(lastY - p[1])) <= slop)
-                throw Fault("inputRejected")
+                throw Fault("inputNotDispatched")
         }
         requireShown(pkg, null)
         injectSwipe(p[0], p[1], p[2], p[3], duration, actionDeadline)
@@ -2275,7 +2481,8 @@ class PrivilegedDisplayCore internal constructor(
 
     private data class PendingTextSubmit(val token: String, val owner: String, val pkg: String,
         val uid: Int?, val displayId: Int, val witness: AccessibilityNodeInfo, val identity: TextInputIdentity,
-        val element: BgNode, val text: String, val inputApplied: Boolean, val deadline: ActionDeadline?)
+        val element: BgNode, val text: String, val inputApplied: Boolean, val deadline: ActionDeadline?,
+        val requiresPreparedFocus: Boolean)
 
     private fun clearPendingSearchSubmit() {
         val old = pendingSearchSubmit
@@ -2292,7 +2499,7 @@ class PrivilegedDisplayCore internal constructor(
         val element = toElement(node, bestText(node), identity.bounds, 0)
         val pending = PendingTextSubmit(UUID.randomUUID().toString(), checkNotNull(owner), pkg,
             request.get(Proto.TARGET_UID) as? Int, displayId(), AccessibilityNodeInfo.obtain(node),
-            identity, element, text, inputApplied, actionDeadline)
+            identity, element, text, inputApplied, actionDeadline, request.getBoolean(Proto.REQUIRE_PREPARED_FOCUS))
         pendingSearchSubmit = pending
         response.putString(Proto.PENDING_SEARCH_SUBMIT, pending.token)
         response.putBoolean(Proto.SEARCH_SUBMIT_INPUT_APPLIED, inputApplied)
@@ -2368,13 +2575,17 @@ class PrivilegedDisplayCore internal constructor(
                         throw Fault("textTargetChanged")
                     if (pending.inputApplied && (node.isShowingHintText || node.text?.toString() != pending.text))
                         throw Fault("textTargetChanged")
-                    // Ordinary consent names the original input. Restoring it never targets a new focus.
+                    val preparedFocus = PreparedInputFocus(pending.requiresPreparedFocus)
+                    if (!preparedFocus.permits { node.refresh() && node.isFocused && read.targetFocused })
+                        throw Fault("preparedFocusChanged")
+                    // Ordinary consent names the original input; prepared input cannot restore its focus.
                     if (!read.targetFocused || !node.isFocused) {
+                        if (pending.requiresPreparedFocus) throw Fault("preparedFocusChanged")
                         requireShown(pkg, pending.uid)
                         pending.deadline?.beforeAction()
                         if (!node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) throw Fault("textFocusMissing")
                     }
-                    if (!pending.inputApplied) setTextAndReadback(automation, node, pending.text, response, pending.deadline)
+                    if (!pending.inputApplied) setTextAndReadback(automation, node, pending.text, response, pending.deadline, preparedFocus)
                     val fresh = freshSubmitTree(automation, pkg, pending.witness)
                     val original = checkNotNull(fresh.target)
                     try {
@@ -2390,8 +2601,10 @@ class PrivilegedDisplayCore internal constructor(
     }
 
     private fun setTextAndReadback(automation: UiAutomation, node: AccessibilityNodeInfo, text: String,
-                                   response: Bundle, actionDeadline: ActionDeadline?) {
+                                   response: Bundle, actionDeadline: ActionDeadline?, preparedFocus: PreparedInputFocus) {
         val arguments = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
+        actionDeadline?.check()
+        if (!preparedFocus.permits { node.refresh() && node.isFocused }) throw Fault("preparedFocusChanged")
         actionDeadline?.beforeAction()
         val accepted = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
         response.putBoolean(Proto.ACCEPTED, accepted)
@@ -2416,6 +2629,8 @@ class PrivilegedDisplayCore internal constructor(
         }
         val text = request.get(Proto.TEXT) as? String ?: throw Fault("invalidArguments")
         val index = request.getInt(Proto.ELEMENT, -1)
+        val requiresPreparedFocus = request.getBoolean(Proto.REQUIRE_PREPARED_FOCUS)
+        val preparedFocus = PreparedInputFocus(requiresPreparedFocus)
         if (index < 1 || text.length > 500 || '\u0000' in text) throw Fault("invalidArguments")
         val vd = display ?: throw Fault("displayMissing")
         withTreeConnection(vd.display, pkg, "textConnectionUnavailable") { automation ->
@@ -2443,19 +2658,21 @@ class PrivilegedDisplayCore internal constructor(
                     onRead?.invoke(captured)
                     val requiresSearchSubmit = submit && request.getBoolean(Proto.REQUIRE_SEARCH_SUBMIT)
                     val identity = textInputIdentity(node)
+                    if (!preparedFocus.permits { node.refresh() && node.isFocused }) throw Fault("preparedFocusChanged")
                     if (requiresSearchSubmit && !NativeSearchInput.matches(node)) {
                         keepPendingSearchSubmit(pkg, request, response, node, text, inputApplied = false, actionDeadline = actionDeadline)
                         return@withTreeConnection
                     }
                     if (submit) {
                         if (!node.isFocused) {
+                            if (requiresPreparedFocus) throw Fault("preparedFocusChanged")
                             actionDeadline?.beforeAction()
                             if (!node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) throw Fault("textFocusMissing")
                         }
                         if (!node.refresh() || !node.isFocused) throw Fault("textTargetChanged")
                     }
                     requireShown(pkg, null)
-                    setTextAndReadback(automation, node, text, response, actionDeadline)
+                    setTextAndReadback(automation, node, text, response, actionDeadline, preparedFocus)
                     if (submit) {
                         val fresh = freshSubmitTree(automation, pkg, node)
                         val original = checkNotNull(fresh.target)
@@ -2543,14 +2760,28 @@ class PrivilegedDisplayCore internal constructor(
         if (waitForFinish && !accepted) throw Fault("inputRejected")
     }
 
-    private fun setImePolicyHide(displayId: Int) {
+    private val windowManagerType by lazy { Class.forName("android.view.IWindowManager") }
+    private val windowManager by lazy {
         val sm = Class.forName("android.os.ServiceManager")
-        val binder = sm.getMethod("getService", String::class.java).invoke(null, "window") as IBinder
-        val wm = Class.forName("android.view.IWindowManager\$Stub")
+        val binder = sm.getMethod("getService", String::class.java).invoke(null, "window") as? IBinder
+            ?: throw Fault("deviceUnavailable")
+        Class.forName("android.view.IWindowManager\$Stub")
             .getMethod("asInterface", IBinder::class.java).invoke(null, binder)
+    }
+    private val keyguardLockedQuery by lazy { windowManagerType.getMethod("isKeyguardLocked") }
+
+    // On Android 17, KeyguardManager can initialize animator scale from app shared memory,
+    // which app_process has not installed. Read the same system lock state without that setup.
+    private fun isKeyguardLocked(): Boolean = try {
+        keyguardLockedQuery.invoke(windowManager) as Boolean
+    } catch (e: InvocationTargetException) {
+        throw e.targetException
+    }
+
+    private fun setImePolicyHide(displayId: Int) {
         // DISPLAY_IME_POLICY_HIDE == 2
-        wm.javaClass.getMethod("setDisplayImePolicy", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
-            .invoke(wm, displayId, 2)
+        windowManagerType.getMethod("setDisplayImePolicy", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+            .invoke(windowManager, displayId, 2)
     }
 
     /**
@@ -2597,9 +2828,6 @@ class PrivilegedDisplayCore internal constructor(
 
     companion object {
         private val PACKAGE = Regex("[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+")
-        private val FLAG_NAMES = listOf(
-            "PUBLIC", "OWN_CONTENT_ONLY", "SUPPORTS_TOUCH", "DESTROY_CONTENT_ON_REMOVAL",
-            "TRUSTED", "OWN_FOCUS", "STEAL_TOP_FOCUS_DISABLED")
         private val KEYS = mapOf(
             "back" to KeyEvent.KEYCODE_BACK, "home" to KeyEvent.KEYCODE_HOME,
             "enter" to KeyEvent.KEYCODE_ENTER, "delete" to KeyEvent.KEYCODE_DEL,
