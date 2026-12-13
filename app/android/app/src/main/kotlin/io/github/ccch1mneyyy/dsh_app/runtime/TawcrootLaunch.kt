@@ -59,6 +59,10 @@ object TawcrootLaunch {
             put("stdin", "/proc/self/fd/0")
             put("stdout", "/proc/self/fd/1")
             put("stderr", "/proc/self/fd/2")
+            // Bionic's resolver reaches netd's DNS proxy through this socket. The guest's
+            // glibc tools read /etc/resolv.conf, but bionic-linked tools (Termux JDK/Gradle)
+            // do not, so without the link they cannot resolve any name.
+            if (File("/dev/socket/dnsproxyd").exists()) put("socket/dnsproxyd", "/dev/socket/dnsproxyd")
         })
         val properties = "/dev/__properties__"
         val fixed = linkedMapOf<String, String?>(
@@ -117,6 +121,8 @@ object TawcrootLaunch {
         check(!Files.isSymbolicLink(dir.toPath()) && (dir.isDirectory || dir.mkdirs())) { "tawcroot: cannot create ${dir.name}" }
         for ((name, target) in view.links) {
             val link = File(dir, name).toPath()
+            // Nested links (e.g. socket/dnsproxyd) need their parent directory first.
+            link.parent?.let { Files.createDirectories(it) }
             val expected = File(target).toPath()
             val existing = try {
                 if (Files.isSymbolicLink(link)) Files.readSymbolicLink(link) else null

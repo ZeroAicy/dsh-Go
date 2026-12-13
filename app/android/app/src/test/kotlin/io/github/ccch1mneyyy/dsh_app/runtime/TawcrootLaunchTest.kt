@@ -106,4 +106,17 @@ class TawcrootLaunchTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test fun devViewSupportsNestedLinks() {
+        val dir = kotlin.io.path.createTempDirectory("tawc-dev-nested").toFile()
+        try {
+            val view = TawcrootLaunch.DevView(File(dir, "dev-view").path,
+                mapOf("socket/dnsproxyd" to "/dev/socket/dnsproxyd"))
+            TawcrootLaunch.writeDevView(view)
+            assertEquals("/dev/socket/dnsproxyd",
+                Files.readSymbolicLink(File(dir, "dev-view/socket/dnsproxyd").toPath()).toString())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
