@@ -35,7 +35,9 @@ class TawcrootLaunchTest {
             "-b", "$runtime/dev-view:/dev", "-b", "/proc:/proc", "-b", "/sys:/sys",
             "-b", "$root/var/lib/dsh-app/empty:/sys/fs/selinux", "-b", "$root/var/lib/dsh-app/shm:/dev/shm",
             "-b", "/data:/data", "-b", "/linkerconfig:/linkerconfig",
-            "-b", "/system:/system", "-b", "/apex:/apex", "--",
+            "-b", "/system:/system", "-b", "/apex:/apex",
+            "-b", "/dev/__properties__:/dev/__properties__",
+            "--",
         ) + guest, plan.argv)
         assertEquals("$root/root", plan.cwd)
         assertEquals(mapOf("PATH" to "/system/bin:/system/xbin", "HOME" to "/files"), plan.environment)
@@ -43,6 +45,15 @@ class TawcrootLaunchTest {
         for ((name, target) in mapOf("random" to "/dev/urandom", "fd" to "/proc/self/fd", "stdin" to "/proc/self/fd/0",
                 "stdout" to "/proc/self/fd/1", "stderr" to "/proc/self/fd/2")) {
             assertEquals(target, plan.devView.links[name])
+        }
+    }
+
+    @Test fun explicitPropertiesBindMatchesLegacyTemplate() {
+        val binds = fixedBinds.toMutableList().apply { add(indexOf("/system"), "/dev/__properties__") }
+        val legacy = TawcrootLaunch.prepare(root, native, proot(), hostEnv)
+        assertEquals(legacy, TawcrootLaunch.prepare(root, native, proot(binds), hostEnv))
+        assertThrows(TawcrootLaunch.Unsupported::class.java) {
+            TawcrootLaunch.prepare(root, native, proot(binds + "/dev/__properties__"), hostEnv)
         }
     }
 

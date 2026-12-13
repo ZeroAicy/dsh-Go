@@ -1761,6 +1761,7 @@ def launch_template():
         "-b", "{ROOTFS}/var/lib/dsh-app/shm:/dev/shm",
         "-b", "/data",
         "-b", "/linkerconfig",
+        "-b", "/dev/__properties__",
         "-b", "/system",
         "-b", "/apex",
         "/usr/bin/env", "-i",

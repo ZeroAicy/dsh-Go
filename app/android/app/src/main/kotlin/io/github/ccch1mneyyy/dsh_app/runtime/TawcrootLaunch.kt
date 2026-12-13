@@ -60,6 +60,7 @@ object TawcrootLaunch {
             put("stdout", "/proc/self/fd/1")
             put("stderr", "/proc/self/fd/2")
         })
+        val properties = "/dev/__properties__"
         val fixed = linkedMapOf<String, String?>(
             "/dev" to "${view.directory}:/dev",
             "/dev/urandom:/dev/random" to null,
@@ -75,6 +76,7 @@ object TawcrootLaunch {
             "/linkerconfig" to "/linkerconfig:/linkerconfig",
             "/system" to "/system:/system",
             "/apex" to "/apex:/apex",
+            properties to null,
         )
         val remaining = fixed.keys.toMutableSet()
         val guests = mutableSetOf<String>()
@@ -99,8 +101,10 @@ object TawcrootLaunch {
             }
             at += 2
         }
+        // Older templates rely on PRoot binding all of /dev. Our dev-view needs a separate bind.
+        remaining.remove(properties)
         if (remaining.isNotEmpty()) throw Unsupported("bind")
-        argv += "--"
+        argv += listOf("-b", "$properties:$properties", "--")
         // env -i, its assignments and the command are already prepared; pass them through untouched.
         argv += prootArgv.drop(envAt)
         val environment = hostEnvironment.filterKeys { !it.startsWith("PROOT_") && it != "LD_LIBRARY_PATH" }
