@@ -1,0 +1,95 @@
+上游：wmww/tawc@a49a4075228f4801dadc1eee584aed33fe8ea4ce，MIT。
+路径相对于解包后的 tawcroot 目录，接在现有兼容补丁之后。
+范围：跟随自身 proc exe 时重新翻译到 guest 可执行文件，使 open/stat 与 readlink 身份一致；
+保留 NOFOLLOW、其他进程及内部 raw-syscall 自重启语义。
+
+--- a/src/path.c
++++ b/src/path.c
+@@ -709,16 +709,11 @@
+ 		.cwd_to_guest_abs = prod_cwd_to_guest_abs,
+ 		.cwd_ctx          = 0,
+ 	};
+-	/* Own-root rewrite. `/proc/self/root/X` means `/X` to a chroot'd
+-	 * process; we never chroot, so the kernel would hand the guest the
+-	 * HOST root. Re-drive translation on the remainder against the
+-	 * current root view instead, which is both what a real chroot
+-	 * answers and inside the view by construction. Cold: the loop body
+-	 * only runs for a path that actually names our own root link, and
+-	 * each pass strictly shortens the path (nesting like
+-	 * /proc/self/root/proc/self/root/x unwinds one link per pass), so
+-	 * the hop bound is a backstop, not a policy. Exhausting it must
+-	 * NOT fall through to the kernel — that is the escape. */
++	/* Own root/exe links name the guest view, not the host root or
++	 * libtawcroot. Re-drive translation so open/stat agree with readlink;
++	 * Bionic realpath rejects a different (device, inode). NOFOLLOW and
++	 * PARENT_* still act on a bare link itself. Raw internal syscalls
++	 * bypass this translator, preserving the launcher's own re-exec. */
+ 	struct tawcroot_path_scratch *rw = 0;
+ 	const char *path = guest_path;
+ 	int proc_bind = 0;
+@@ -730,14 +725,19 @@
+ 		if (!proc_bind) break;
+ 		int kind;
+ 		size_t ml = tawcroot_proc_magic_link_classify(out_suffix, &kind);
+-		if (ml == 0 || kind != TAWCROOT_PROC_MAGIC_ROOT_OWN) break;
++		if (ml == 0 || (kind != TAWCROOT_PROC_MAGIC_ROOT_OWN &&
++		                kind != TAWCROOT_PROC_MAGIC_EXE_OWN)) break;
+ 		if (!magic_link_traversed(mode, out_suffix, ml)) break;
++		if (kind == TAWCROOT_PROC_MAGIC_EXE_OWN &&
++		    tawcroot_guest_exe_path_len == 0) break;
+ 		if (hop >= 8) { r.err = TAWC_ELOOP; break; }
+ 
+ 		if (!rw) rw = tawcroot_path_scratch_acquire();
+ 		char  *next = rw->buf[0];
+ 		size_t pos  = 0;
+-		if (tawc_str_append(next, TAWCROOT_PATH_SCRATCH_SIZE, &pos, "/") ||
++		const char *target = kind == TAWCROOT_PROC_MAGIC_EXE_OWN
++			? tawcroot_guest_exe_path : "/";
++		if (tawc_str_append(next, TAWCROOT_PATH_SCRATCH_SIZE, &pos, target) ||
+ 		    tawc_str_append(next, TAWCROOT_PATH_SCRATCH_SIZE, &pos,
+ 				    out_suffix + ml)) {
+ 			r.err = TAWC_ENAMETOOLONG;
+--- a/src/proc_shadow.c
++++ b/src/proc_shadow.c
+@@ -212,6 +212,11 @@
+ 			*kind = resolve_mine(tid) ? TAWCROOT_PROC_MAGIC_ROOT_OWN
+ 						  : TAWCROOT_PROC_MAGIC_CONTAIN;
+ 		return (size_t)(tail + 4 - suf);
++	} else if (tail[0] == 'e' && tail[1] == 'x' && tail[2] == 'e' &&
++		   (tail[3] == 0 || tail[3] == '/')) {
++		if (!resolve_mine(tid)) return 0;
++		if (kind) *kind = TAWCROOT_PROC_MAGIC_EXE_OWN;
++		return (size_t)(tail + 3 - suf);
+ 	} else {
+ 		return 0;
+ 	}
+--- a/include/proc_shadow.h
++++ b/include/proc_shadow.h
+@@ -106,7 +106,7 @@
+ 
+ /* Byte length of the dir/entry magic-link prefix in a /proc-RELATIVE
+  * suffix (no leading "/proc/"): (self|thread-self|<pid>)/(task/<tid>/)?
+- * then fd/<entry>, map_files/<entry>, cwd, or root. 0 = no match. Used
++ * then fd/<entry>, map_files/<entry>, cwd, root, or exe. 0 = no match. Used
+  * by the read-only-bind stage-2 check (readlink exactly the prefix,
+  * RO-prefix-check the target); shares the pid/task grammar with the
+  * shadow classifiers above so two matchers can't disagree. */
+@@ -123,7 +123,9 @@
+  *   ROOT_OWN  our own root. The kernel resolves it to the HOST root
+  *             (tawcroot never chroots), where a real chroot would give
+  *             the guest's root — so it is rewritten, not refused.
+- *   CONTAIN   everything else (cwd, any other process's link): resolve
++ *   EXE_OWN   our own exe. Following it must open the stashed guest
++ *             executable, matching readlink rather than libtawcroot.
++ *   CONTAIN   cwd and other processes' fd/map_files/root links: resolve
+  *             through the kernel, then require the target to be in view.
+  *
+  * Costs one /proc/<n>/status read for a numeric pid that isn't ours,
+@@ -132,6 +134,7 @@
+ #define TAWCROOT_PROC_MAGIC_FD_OWN    1
+ #define TAWCROOT_PROC_MAGIC_ROOT_OWN  2
+ #define TAWCROOT_PROC_MAGIC_CONTAIN   3
++#define TAWCROOT_PROC_MAGIC_EXE_OWN   4
+ size_t tawcroot_proc_magic_link_classify(const char *suf, int *kind);
+ 
+ /* Fast-out for fd-relative accesses: can this relative leaf even

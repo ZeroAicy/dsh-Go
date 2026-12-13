@@ -9,7 +9,8 @@
   "androidApi": 29,
   "patches": [
     "bind-aware-oracle.diff",
-    "shm-bind-precedence.diff"
+    "shm-bind-precedence.diff",
+    "proc-exe-follow.diff"
   ],
   "cSources": [
     "src/main.c",

@@ -7,6 +7,7 @@ on:
       - '.github/workflows/tawcroot-compat.yml'
       - 'runtime/tawcroot/**'
       - 'runtime/tests/tawcroot_shm_probe.py'
+      - 'runtime/tests/tawcroot_proc_exe_probe.c'
       - 'runtime/tests/test_tawcroot_build.py'
       - 'runtime/lib/rtbuild.py'
   workflow_dispatch:
@@ -43,6 +44,10 @@ jobs:
           ln -s usr/lib "$root/lib"
           ln -s usr/lib64 "$root/lib64"
           cp runtime/tests/tawcroot_shm_probe.py "$root/probe.py"
+          cc -O2 -Wall -Wextra -Werror runtime/tests/tawcroot_proc_exe_probe.c -o "$root/proc-exe-probe"
+          timeout 45s env -i PATH=/usr/bin:/bin LC_ALL=C \
+            runtime/out-tawcroot/jniLibs/x86_64/libtawcroot.so -s -r "$root" \
+            -b /usr:/usr -b /etc:/etc -b /proc:/proc -- /proc-exe-probe
           timeout 45s env -i PATH=/usr/bin:/bin LC_ALL=C \
             runtime/out-tawcroot/jniLibs/x86_64/libtawcroot.so -s -r "$root" \
             -b /usr:/usr -b /etc:/etc -b /proc:/proc \

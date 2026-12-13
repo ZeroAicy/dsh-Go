@@ -45,6 +45,70 @@ SYSCALLS_FS_C = """int tawcroot_fs_classify_shm(const char *local_path, const ch
 """
 
 
+# Additional unchanged patch sites from the pinned upstream source.
+PROC_EXE_FIXTURES = {
+    'src/path.c': """		.cwd_to_guest_abs = prod_cwd_to_guest_abs,
+		.cwd_ctx          = 0,
+	};
+	/* Own-root rewrite. `/proc/self/root/X` means `/X` to a chroot'd
+	 * process; we never chroot, so the kernel would hand the guest the
+	 * HOST root. Re-drive translation on the remainder against the
+	 * current root view instead, which is both what a real chroot
+	 * answers and inside the view by construction. Cold: the loop body
+	 * only runs for a path that actually names our own root link, and
+	 * each pass strictly shortens the path (nesting like
+	 * /proc/self/root/proc/self/root/x unwinds one link per pass), so
+	 * the hop bound is a backstop, not a policy. Exhausting it must
+	 * NOT fall through to the kernel — that is the escape. */
+	struct tawcroot_path_scratch *rw = 0;
+	const char *path = guest_path;
+	int proc_bind = 0;
+		if (!proc_bind) break;
+		int kind;
+		size_t ml = tawcroot_proc_magic_link_classify(out_suffix, &kind);
+		if (ml == 0 || kind != TAWCROOT_PROC_MAGIC_ROOT_OWN) break;
+		if (!magic_link_traversed(mode, out_suffix, ml)) break;
+		if (hop >= 8) { r.err = TAWC_ELOOP; break; }
+
+		if (!rw) rw = tawcroot_path_scratch_acquire();
+		char  *next = rw->buf[0];
+		size_t pos  = 0;
+		if (tawc_str_append(next, TAWCROOT_PATH_SCRATCH_SIZE, &pos, "/") ||
+		    tawc_str_append(next, TAWCROOT_PATH_SCRATCH_SIZE, &pos,
+				    out_suffix + ml)) {
+			r.err = TAWC_ENAMETOOLONG;
+""",
+    'src/proc_shadow.c': """			*kind = resolve_mine(tid) ? TAWCROOT_PROC_MAGIC_ROOT_OWN
+						  : TAWCROOT_PROC_MAGIC_CONTAIN;
+		return (size_t)(tail + 4 - suf);
+	} else {
+		return 0;
+	}
+""",
+    'include/proc_shadow.h': """
+/* Byte length of the dir/entry magic-link prefix in a /proc-RELATIVE
+ * suffix (no leading "/proc/"): (self|thread-self|<pid>)/(task/<tid>/)?
+ * then fd/<entry>, map_files/<entry>, cwd, or root. 0 = no match. Used
+ * by the read-only-bind stage-2 check (readlink exactly the prefix,
+ * RO-prefix-check the target); shares the pid/task grammar with the
+ * shadow classifiers above so two matchers can't disagree. */
+ *   ROOT_OWN  our own root. The kernel resolves it to the HOST root
+ *             (tawcroot never chroots), where a real chroot would give
+ *             the guest's root — so it is rewritten, not refused.
+ *   CONTAIN   everything else (cwd, any other process's link): resolve
+ *             through the kernel, then require the target to be in view.
+ *
+ * Costs one /proc/<n>/status read for a numeric pid that isn't ours,
+#define TAWCROOT_PROC_MAGIC_FD_OWN    1
+#define TAWCROOT_PROC_MAGIC_ROOT_OWN  2
+#define TAWCROOT_PROC_MAGIC_CONTAIN   3
+size_t tawcroot_proc_magic_link_classify(const char *suf, int *kind);
+
+/* Fast-out for fd-relative accesses: can this relative leaf even
+""",
+}
+
+
 def synthetic_elf(abi, *, machine=None, alignment=16384, needed=None, entry_delta=512):
     """ELF headers only; nothing executable."""
     _, expected_machine, base = BUILD.ABIS[abi]
@@ -82,9 +146,11 @@ class TawcrootBuildTests(unittest.TestCase):
             self.patches.append({"path": path.as_posix(), "sha256": hashlib.sha256(data).hexdigest()})
         self.archive = self.root / "fixture.zip"
         prefix = self.source["archiveRoot"] + "/"
-        sources = {"src/path.c": PATH_C, "src/syscalls_fs.c": SYSCALLS_FS_C}
+        sources = dict(PROC_EXE_FIXTURES)
+        sources["src/path.c"] = PATH_C + sources["src/path.c"]
+        sources["src/syscalls_fs.c"] = SYSCALLS_FS_C
         with zipfile.ZipFile(self.archive, "w") as zipped:
-            for name in self.source["cSources"] + ["include/example.h"]:
+            for name in self.source["cSources"] + ["include/example.h", "include/proc_shadow.h"]:
                 zipped.writestr(prefix + "tawcroot/" + name, sources.get(name, "/* fixture */\n"))
             zipped.writestr(prefix + "LICENSE.MIT", "MIT fixture\n")
             zipped.writestr(prefix + "tawcroot/tests/example.c", "not production\n")
@@ -148,7 +214,9 @@ class TawcrootBuildTests(unittest.TestCase):
         self.assertFalse((self.root / "x/app").exists())
 
     def test_source_patches_require_one_unchanged_old_block_each(self):
-        for filename, original in (("path.c", PATH_C), ("syscalls_fs.c", SYSCALLS_FS_C)):
+        for filename, original in (("path.c", PATH_C + PROC_EXE_FIXTURES["src/path.c"]),
+                                   ("syscalls_fs.c", SYSCALLS_FS_C),
+                                   ("proc_shadow.c", PROC_EXE_FIXTURES["src/proc_shadow.c"])):
             for text in ("/* source drift */\n", original + original):
                 with self.subTest(filename=filename, duplicate=text.startswith(original)):
                     src = BUILD.extract_source(self.archive, self.source, self.root / "x")
@@ -195,7 +263,7 @@ class TawcrootBuildTests(unittest.TestCase):
                          {key: self.source[key] for key in ("repo", "commit", "archiveSha256")})
         self.assertEqual(manifest["schema"], 2)
         self.assertEqual(manifest["sourcePatches"], self.patches)
-        self.assertEqual(len(self.patches), 2)
+        self.assertEqual(len(self.patches), 3)
         before = (out / "manifest.json").read_bytes()
 
         def x64_wrong(abi):
