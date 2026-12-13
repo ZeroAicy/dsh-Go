@@ -43,7 +43,7 @@ LINK_FLAGS = [
     "-static", "-nostdlib", "-nostartfiles", "-Wl,--build-id=none",
     "-Wl,-z,noexecstack", "-Wl,-z,relro", "-Wl,-z,max-page-size=16384",
 ]
-HOSTS = {"linux": "linux-x86_64", "darwin": "darwin-x86_64", "win32": "windows-x86_64"}
+HOSTS = {"android": "linux-aarch64", "linux": "linux-x86_64", "darwin": "darwin-x86_64", "win32": "windows-x86_64"}
 
 
 def sha256(path):

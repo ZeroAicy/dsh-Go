@@ -34,6 +34,11 @@ set -euo pipefail
 HERE="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CACHE="$HERE/.cache"
 WORK="$HERE/.work"
+# Android shared storage cannot create the symlinks required by npm ci.
+case "$(realpath "$HERE")" in
+  /sdcard/*|/storage/emulated/*)
+    WORK="${XDG_CACHE_HOME:-$HOME/.cache}/dsh-go/runtime-$(printf '%s' "$HERE" | sha256sum | cut -c1-16)" ;;
+esac
 OUT="${RUNTIME_OUT:-$HERE/out}"   # the app build reads runtime/out; RUNTIME_OUT stages a build elsewhere
 RUNTIME_LAYERS="${RUNTIME_LAYERS:-0}"  # opt in until Android/host validation completes
 BASE_LAYER_CACHE="${BASE_LAYER_CACHE:-$CACHE/base-layers}"
