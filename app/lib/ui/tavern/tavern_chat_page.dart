@@ -9,7 +9,7 @@ import 'dart:convert';
 import 'package:dsh_tavern/dsh_tavern.dart';
 import 'package:flutter/foundation.dart' show DiagnosticPropertiesBuilder, IntProperty, ValueListenable, listEquals;
 import 'package:flutter/material.dart';
-import 'package:flutter/scheduler.dart' show SchedulerBinding;
+import 'package:flutter/scheduler.dart' show SchedulerBinding, SchedulerPhase;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -18,11 +18,13 @@ import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../speech/read_aloud.dart';
 import '../../speech/voice_cloud.dart';
+import '../common/edge_fade.dart';
 import '../speech/speech_ui.dart';
 import '../../state/connection_state.dart';
 import '../../state/provider_keys.dart';
 import '../../state/providers_state.dart';
 import '../../state/settings_state.dart';
+import '../../state/talk_days_state.dart';
 import '../../state/voice_model_state.dart';
 import '../../state/voice_settings.dart';
 import '../../state/voice_state.dart';
@@ -92,6 +94,7 @@ import 'tavern_reading.dart';
 import 'tavern_stage_panel.dart';
 import 'tavern_vn_view.dart';
 import 'tavern_tool_strip.dart';
+import 'tavern_transcript.dart';
 import 'tavern_widgets.dart';
 
 typedef _CanvasText = ({String source, String html, bool unmarked});
@@ -292,7 +295,7 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
   Stream<TavernEvent> _sendAfterMvu(String text) {
     Stream<TavernEvent> send() {
       _waitingMvuDraft = null;
-      _countMessage();
+      _countMessage(said: text.trim().isNotEmpty);
       return _tavern.send(widget.chatId, text);
     }
 
@@ -468,6 +471,7 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
     _voice = VoiceInputController(
       input: _input,
       bridge: ref.read(voiceBridgeProvider),
+      allowRemote: (client) => mounted && ref.read(voiceSettingsProvider.notifier).allowsRemote(client),
       mode: () => ref.read(voiceSettingsProvider.notifier).ready(),
       cloud: (mode) => ref.read(voiceCloudProvider)(mode),
       cloudLikely: () => ref.read(voiceCloudLikelyProvider)(),
@@ -922,6 +926,7 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
               _thinkingTick = Timer.periodic(const Duration(seconds: 1), (_) => _thinking.value = _thinking.value! + 1);
             }
           case TavernTurnDone(:final message, :final finishReason):
+            _keepReply(message);
             _countTokens(message);
             // Cut short by the reply limit, or by the provider's filter: say
             // so over the composer, with the way on.
@@ -953,6 +958,7 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
                 }
             }
           case TavernTurnFailed(:final kind, :final detail, :final partial, :final toolFailureCode):
+            _keepReply(partial);
             if (partial == null && draft != null && _input.text.isEmpty) _input.text = draft;
             if (kind == TavernFailure.cancelled) return _finish();
             final l10n = context.l10n;
@@ -1054,6 +1060,7 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
             _thinkingTick = Timer.periodic(const Duration(seconds: 1), (_) => _thinking.value = _thinking.value! + 1);
           }
         case TavernTurnDone(:final message):
+          _keepReply(message);
           _countTokens(message);
           if (_replyCost(message) case final cost? when cost > most) {
             costliest = message;
@@ -1067,8 +1074,10 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
           unawaited(_reload());
         case TavernToolActivity():
           _refreshTools();
+        case TavernTurnFailed(:final partial):
+          _keepReply(partial);
         default:
-        // A member's failure ends the batch: its Finished says how.
+          break;
       }
     }
 
@@ -1157,14 +1166,17 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
     Feel.tick();
     final text = _input.text;
     _input.clear();
-    _countMessage();
+    _countMessage(said: text.trim().isNotEmpty);
     _runGroup(() => _tavern.sendGroup(widget.chatId, text, speakerCharacterId: characterId), draft: text);
   }
 
-  /// Anonymous usage statistics (lib/usage/usage_stats.dart): one more
-  /// message the person sent here. Not in the preview.
-  void _countMessage() {
-    if (_tavern is! TavernPreview) ref.read(usageStatsProvider.notifier).count(UsageCount.tavern);
+  /// One more message the person sent here: in the anonymous usage statistics
+  /// (lib/usage/usage_stats.dart), and in today's square of 过去一年的对话 when
+  /// they [said] something. Not in the preview.
+  void _countMessage({required bool said}) {
+    if (_tavern is TavernPreview) return;
+    ref.read(usageStatsProvider.notifier).count(UsageCount.tavern);
+    if (said) ref.read(talkDaysProvider.notifier).count();
   }
 
   /// The tokens [message]'s provider reported, when it did; never estimated.
@@ -1273,6 +1285,14 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
     _refreshTools();
   }
 
+  // The path can still hold the empty stub until the asynchronous reload.
+  // Don't collapse the reply for a frame and lose the reader's offset.
+  void _keepReply(TavernMessage? reply) {
+    final path = _messages;
+    if (reply == null || path == null || path.lastOrNull?.nodeId != reply.nodeId) return;
+    _messages = [...path.take(path.length - 1), reply];
+  }
+
   void _finish({String? error, bool calm = false, ({String label, VoidCallback onPressed})? action}) {
     _refreshTools();
     unawaited(_turn?.cancel());
@@ -1341,7 +1361,7 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
   void _sendDraft(String text) {
     // A group: the line goes to all of them, who answer in turn.
     if (_groupChat) {
-      _countMessage();
+      _countMessage(said: text.trim().isNotEmpty);
       _runGroup(() => _tavern.sendGroup(widget.chatId, text), draft: text);
       return;
     }
@@ -1448,6 +1468,9 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
   Future<void> _sendAside(String text, {required bool narrate}) async {
     final l10n = context.l10n;
     final messenger = ScaffoldMessenger.of(context);
+    // Yours with no reply still counts in 过去一年的对话, even if the page has
+    // gone by the time it is kept; narration isn't a turn.
+    final talk = narrate || _tavern is TavernPreview ? null : ref.read(talkDaysProvider.notifier);
     _input.clear();
     try {
       if (narrate) {
@@ -1461,6 +1484,8 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
       messenger.showBriefNotice(l10n.tavernSendFailed);
       return;
     }
+    talk?.count();
+    if (!mounted) return;
     _vnFollowRequest++;
     unawaited(_reload());
   }
@@ -1682,6 +1707,7 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
   }
 
   Future<void> _menu(TavernMessage message, {required bool last}) async {
+    Feel.press();
     final l10n = context.l10n;
     final character = message.role == TavernRole.character;
     final marked = ref.read(tavernBookmarksProvider(widget.chatId).notifier).has(message.nodeId);
@@ -2267,6 +2293,9 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
                         _ => null,
                       };
                       if (metrics != null && metrics.axis == Axis.vertical) {
+                        // A layout correction can start a ballistic scroll synchronously.
+                        // Let the ensuing metrics notification update the chrome after layout.
+                        if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) return false;
                         // Shaded whenever the story is longer than the screen, at either
                         // end too: the oldest message sits close under the header and an
                         // overscroll pulls the text under it.
@@ -2288,10 +2317,12 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
                       behavior: HitTestBehavior.translucent,
                       onTap: () => _immersive.value = false,
                       child: TavernIslandViewport(
-                        child: ListView(
+                        child: TavernTranscript(
                           key: const ValueKey('tavern-transcript'),
                           controller: _transcript,
-                          reverse: true,
+                          tail: rows.lastOrNull is _StreamingReply
+                              ? (id: _streamNode, live: !_drafting)
+                              : (id: shown.lastOrNull?.nodeId, live: false),
                           padding: EdgeInsets.fromLTRB(16, 12, 16, topInset + 8),
                           children: [
                             // Keyed by message: a new one below keeps each row's
@@ -2822,20 +2853,22 @@ class _SlashRow extends StatelessWidget {
       TavernSlash.impersonate => l10n.tavernWriteForMe,
     };
     return _TrayRow(
-      child: ListView.separated(
-        key: const ValueKey('tavern-slash-row'),
-        scrollDirection: Axis.horizontal,
-        itemCount: TavernSlash.values.length,
-        separatorBuilder: (_, _) => const SizedBox(width: _TrayRow.gap),
-        itemBuilder: (context, i) {
-          final c = TavernSlash.values[i];
-          return CapsuleChoiceChip(
-            key: ValueKey('tavern-slash-${c.word}'),
-            label: '/${c.word} ${label(c)}',
-            selected: false,
-            onSelected: () => onPick(c),
-          );
-        },
+      child: HorizontalEdgeFade(
+        child: ListView.separated(
+          key: const ValueKey('tavern-slash-row'),
+          scrollDirection: Axis.horizontal,
+          itemCount: TavernSlash.values.length,
+          separatorBuilder: (_, _) => const SizedBox(width: _TrayRow.gap),
+          itemBuilder: (context, i) {
+            final c = TavernSlash.values[i];
+            return CapsuleChoiceChip(
+              key: ValueKey('tavern-slash-${c.word}'),
+              label: '/${c.word} ${label(c)}',
+              selected: false,
+              onSelected: () => onPick(c),
+            );
+          },
+        ),
       ),
     );
   }
@@ -2910,22 +2943,24 @@ class _QuickReplyRow extends StatelessWidget {
   }
 
   Widget _row(List<(String, String)> scriptButtons) => _TrayRow(
-    child: ListView.separated(
-      key: const ValueKey('tavern-quick-replies'),
-      scrollDirection: Axis.horizontal,
-      itemCount: members.length + directed.length + replies.length + scriptButtons.length + (replies.isEmpty ? 1 : 2),
-      separatorBuilder: (_, _) => const SizedBox(width: _TrayRow.gap),
-      // The director's suggestions arrive whenever it has them: each new
-      // one fades in, a beat after the one before it.
-      itemBuilder: (context, i) => i < members.length
-          ? CapsuleChoiceChip(
-              key: ValueKey('tavern-speak-${members[i].$1}'),
-              icon: AppIcons.mention,
-              label: members[i].$2,
-              selected: false,
-              onSelected: () => onSpeak?.call(members[i].$1),
-            )
-          : _directedOrReply(context, i - members.length, scriptButtons),
+    child: HorizontalEdgeFade(
+      child: ListView.separated(
+        key: const ValueKey('tavern-quick-replies'),
+        scrollDirection: Axis.horizontal,
+        itemCount: members.length + directed.length + replies.length + scriptButtons.length + (replies.isEmpty ? 1 : 2),
+        separatorBuilder: (_, _) => const SizedBox(width: _TrayRow.gap),
+        // The director's suggestions arrive whenever it has them: each new
+        // one fades in, a beat after the one before it.
+        itemBuilder: (context, i) => i < members.length
+            ? CapsuleChoiceChip(
+                key: ValueKey('tavern-speak-${members[i].$1}'),
+                icon: AppIcons.mention,
+                label: members[i].$2,
+                selected: false,
+                onSelected: () => onSpeak?.call(members[i].$1),
+              )
+            : _directedOrReply(context, i - members.length, scriptButtons),
+      ),
     ),
   );
 
@@ -3419,7 +3454,7 @@ const _Streamed _nothing = (text: '', reasoning: '');
 
 /// The reply being written, rebuilt alone as each piece arrives: its text
 /// as [live] shows it, through the display regex.
-class _StreamingReply extends StatelessWidget {
+class _StreamingReply extends StatefulWidget {
   const _StreamingReply({
     super.key,
     required this.stream,
@@ -3444,69 +3479,134 @@ class _StreamingReply extends StatelessWidget {
   final ValueListenable<int?> thinking;
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: stream,
+  State<_StreamingReply> createState() => _StreamingReplyState();
+}
+
+class _StreamingReplyState extends State<_StreamingReply> {
+  late final ValueNotifier<({String reasoning, bool active})> _reasoning;
+  late final ValueNotifier<bool> _waiting;
+  final _thinkingUrgent = ValueNotifier<int>(0);
+  late _ThinkingClock _clock = _ThinkingClock(seconds: widget.thinking);
+
+  @override
+  void initState() {
+    super.initState();
+    final (:text, :reasoning) = widget.stream.value;
+    _reasoning = ValueNotifier((reasoning: reasoning, active: text.isEmpty));
+    _waiting = ValueNotifier(text.isEmpty && reasoning.isEmpty);
+    widget.stream.addListener(_syncStream);
+  }
+
+  @override
+  void didUpdateWidget(_StreamingReply old) {
+    super.didUpdateWidget(old);
+    if (old.stream != widget.stream) {
+      old.stream.removeListener(_syncStream);
+      widget.stream.addListener(_syncStream);
+      _syncStream();
+    }
+    if (old.thinking != widget.thinking) {
+      _clock = _ThinkingClock(seconds: widget.thinking);
+      _thinkingUrgent.value++;
+    }
+  }
+
+  void _syncStream() {
+    final (:text, :reasoning) = widget.stream.value;
+    final waiting = text.isEmpty && reasoning.isEmpty;
+    if (_waiting.value != waiting) _waiting.value = waiting;
+    final next = (reasoning: reasoning, active: text.isEmpty);
+    final prev = _reasoning.value;
+    if (prev != next) {
+      // Flush immediately when the pill appears/disappears or thinking hands
+      // off to body text; mid-reasoning deltas throttle through _EveryBeat.
+      final urgent = prev.reasoning.isEmpty != next.reasoning.isEmpty || prev.active != next.active;
+      _reasoning.value = next;
+      if (urgent) _thinkingUrgent.value++;
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.stream.removeListener(_syncStream);
+    _reasoning.dispose();
+    _waiting.dispose();
+    _thinkingUrgent.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     // Its words are laid out again at most every 50 ms, not with each piece
     // ([live] passes the text on as it comes while the display regex changes
     // nothing): a long reply is not parsed again a hundred times.
-    child: _EveryBeat(
-      listenable: live,
+    final words = _EveryBeat(
+      listenable: widget.live,
       builder: (context) {
-        final shown = live.shown;
+        final shown = widget.live.shown;
         if (shown.isEmpty) return const SizedBox.shrink();
         // Component tags turn into cards once the reply is in; while it is
         // written, only their words.
         return MarkdownBody(
-          text: indent
+          text: widget.indent
               ? tavernIndentParagraphs(tavernComponentTagsOut(tavernStripMarkers(shown)))
               : tavernComponentTagsOut(tavernStripMarkers(shown)),
           streaming: true,
           selectable: false,
         );
       },
-    ),
-    builder: (context, words) {
-      final (:text, :reasoning) = stream.value;
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (speaker case final who? when who.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 4),
-              child: Text(
-                who,
-                style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                  color: tavernNameColor(context, who, lead: lead),
-                  fontWeight: FontWeight.w600,
-                  fontFamily: tavernNameFont(context),
-                ),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (widget.speaker case final who? when who.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text(
+              who,
+              style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                color: tavernNameColor(context, who, lead: widget.lead),
+                fontWeight: FontWeight.w600,
+                fontFamily: tavernNameFont(context),
               ),
             ),
-          if (reasoning.isNotEmpty)
-            ThinkingPill(
+          ),
+        // Body tokens never mutate _reasoning once text.isNotEmpty, and the
+        // cached _clock keeps ThinkingPill's header memoization intact.
+        _EveryBeat(
+          listenable: _reasoning,
+          immediate: _thinkingUrgent,
+          builder: (context) {
+            final (:reasoning, :active) = _reasoning.value;
+            if (reasoning.isEmpty) return const SizedBox.shrink();
+            return ThinkingPill(
               reasoning: reasoning,
-              active: text.isEmpty,
+              active: active,
               streaming: true,
-              meta: _ThinkingClock(seconds: thinking),
-            ),
-          if (text.isEmpty && reasoning.isEmpty)
-            const Align(alignment: Alignment.centerLeft, child: TypingIndicator())
-          else
-            words!,
-        ],
-      );
-    },
-  );
+              meta: _clock,
+            );
+          },
+        ),
+        ValueListenableBuilder<bool>(
+          valueListenable: _waiting,
+          child: words,
+          builder: (context, waiting, child) =>
+              waiting ? const Align(alignment: Alignment.centerLeft, child: TypingIndicator()) : child!,
+        ),
+      ],
+    );
+  }
 }
 
 /// Builds again when [listenable] changes, at most once every [beat]; the
-/// last change always gets its build.
+/// last change always gets its build. Changes on [immediate] bypass the beat.
 class _EveryBeat extends StatefulWidget {
-  const _EveryBeat({required this.listenable, required this.builder});
+  const _EveryBeat({required this.listenable, this.immediate, required this.builder});
 
   static const beat = Duration(milliseconds: 50);
 
   final Listenable listenable;
+  final Listenable? immediate;
   final WidgetBuilder builder;
 
   @override
@@ -3521,6 +3621,7 @@ class _EveryBeatState extends State<_EveryBeat> {
   void initState() {
     super.initState();
     widget.listenable.addListener(_changed);
+    widget.immediate?.addListener(_flushNow);
   }
 
   @override
@@ -3530,6 +3631,17 @@ class _EveryBeatState extends State<_EveryBeat> {
       old.listenable.removeListener(_changed);
       widget.listenable.addListener(_changed);
     }
+    if (old.immediate != widget.immediate) {
+      old.immediate?.removeListener(_flushNow);
+      widget.immediate?.addListener(_flushNow);
+    }
+  }
+
+  void _flushNow() {
+    _resting?.cancel();
+    _resting = null;
+    _missed = false;
+    setState(() {});
   }
 
   void _changed() {
@@ -3550,6 +3662,7 @@ class _EveryBeatState extends State<_EveryBeat> {
   @override
   void dispose() {
     widget.listenable.removeListener(_changed);
+    widget.immediate?.removeListener(_flushNow);
     _resting?.cancel();
     super.dispose();
   }

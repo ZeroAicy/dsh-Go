@@ -10,6 +10,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
 import '../../../companion/social/social_models.dart';
+import '../../../feel/feel.dart';
 import '../../../l10n/l10n.dart';
 import '../../common/app_sheet.dart';
 import '../../common/brief_notice.dart';
@@ -88,6 +89,7 @@ class _VisitSendSheetState extends ConsumerState<_VisitSendSheet> {
     final l10n = context.l10n;
     final theme = Theme.of(context);
     final colors = DshColors.of(context);
+    final needsCard = ref.watch(companionSocialProvider.select((s) => s.card == null));
     final card = widget.neighbor.card;
     final owner = card.ownerAlias.trim().isEmpty ? card.fishName : card.ownerAlias.trim();
     return SafeArea(
@@ -154,14 +156,16 @@ class _VisitSendSheetState extends ConsumerState<_VisitSendSheet> {
               Padding(
                 padding: const EdgeInsets.fromLTRB(kSheetGutter, 20, kSheetGutter, 10),
                 child: FilledButton(
-                  onPressed: _leaving ? null : () => unawaited(_go()),
+                  onPressed: _leaving || needsCard ? null : () => unawaited(_go()),
                   child: Text(l10n.porchVisitGo),
                 ),
               ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(kSheetGutter + 8, 0, kSheetGutter + 8, 16),
                 child: Text(
-                  l10n.porchVisitCost,
+                  needsCard
+                      ? '${l10n.porchPairNeedsCard}\n${l10n.porchVisitCost}'
+                      : l10n.porchVisitCost,
                   textAlign: TextAlign.center,
                   style: theme.textTheme.bodySmall?.copyWith(color: colors.textTertiary, height: 1.5),
                 ),
@@ -288,6 +292,10 @@ class _PairSheetState extends ConsumerState<_PairSheet> {
 
   Future<void> _accept(String text) async {
     if (_busy || text.trim().isEmpty) return;
+    if (ref.read(companionSocialProvider).card == null) {
+      setState(() => _scan = false);
+      return;
+    }
     setState(() => _busy = true);
     SocialPendingPair? pending;
     try {
@@ -796,6 +804,50 @@ String visitPaceLabel(L10n l10n, SocialPace pace) => switch (pace.pace) {
   VisitPace.custom => l10n.porchPaceEveryDays(pace.customDays),
 };
 
+Future<void> showHostCapSheet(BuildContext context) =>
+    showAppSheet<void>(context, isScrollControlled: true, builder: (_) => const _HostCapSheet());
+
+class _HostCapSheet extends ConsumerWidget {
+  const _HostCapSheet();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = context.l10n;
+    final theme = Theme.of(context);
+    final colors = DshColors.of(context);
+    final cap = ref.watch(companionSocialProvider.select((s) => s.hostDailyCap));
+    final social = ref.read(companionSocialProvider.notifier);
+    return SafeArea(
+      top: false,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SheetHeader(l10n.porchHostCap),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: kSheetGutter),
+            child: SegmentedPill<int>(
+              segments: [
+                PillSegment(0, l10n.porchPaceCapNone),
+                for (final n in const [3, 5, 10]) PillSegment(n, l10n.porchPaceCapTimes(n)),
+              ],
+              selected: cap ?? 0,
+              onChanged: (n) => porchAction(context, () => social.setHostDailyCap(n == 0 ? null : n)),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(kSheetGutter + 8, 14, kSheetGutter + 8, 20),
+            child: Text(
+              l10n.porchHostCapNote,
+              style: theme.textTheme.bodySmall?.copyWith(color: colors.textTertiary, height: 1.6),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 Future<void> showPaceSheet(BuildContext context) =>
     showAppSheet<void>(context, isScrollControlled: true, builder: (_) => const _PaceSheet());
 
@@ -903,12 +955,12 @@ class _Stepper extends StatelessWidget {
     mainAxisSize: MainAxisSize.min,
     children: [
       IconButton(
-        onPressed: onLess,
+        onPressed: feelTap(onLess, Haptic.tick),
         icon: const Icon(AppIcons.decrement, size: 16),
         visualDensity: VisualDensity.compact,
       ),
       IconButton(
-        onPressed: onMore,
+        onPressed: feelTap(onMore, Haptic.tick),
         icon: const Icon(AppIcons.increment, size: 16),
         visualDensity: VisualDensity.compact,
       ),

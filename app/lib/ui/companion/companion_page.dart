@@ -77,6 +77,7 @@ import '../chat/render/markdown_image.dart' show MarkdownImageScope;
 import '../chat/voice/voice_controller.dart';
 import '../common/app_dialog.dart';
 import '../common/app_sheet.dart';
+import '../common/brief_notice.dart';
 import '../common/discard_guard.dart';
 import '../common/empty_view.dart';
 import '../common/fade_in.dart';
@@ -118,7 +119,7 @@ import 'companion_tasks_page.dart';
 import '../../companion/social/social_models.dart';
 import 'social/porch_page.dart';
 import 'social/porch_sheets.dart';
-import 'social/porch_style.dart' show showSocialFailure;
+import 'social/porch_style.dart' show socialFailureText;
 import 'social/postcard.dart';
 
 /// The person removed her pack: the one inside the app waits to be asked for.
@@ -290,6 +291,7 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     (CompanionMemoryStore, int, int, String?, String, String, int, HostRef, Object, bool) key,
     List<({String id, DateTime at, String text})> lines,
   })? _savedScreenLines;
+  ({(ChatController, int, SessionLogEvent?, SessionLogEvent?) key, Set<String> ids})? _savedHostScreenLineIds;
 
   /// What she's doing in her corner (the stage's word for it).
   String _home = 'idle';
@@ -509,10 +511,15 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     _mapHandoff = CompanionMapHandoff(ref.read(companionMapsProvider));
     // Anonymous usage statistics: the room was opened once more.
     ref.read(usageStatsProvider.notifier).count(UsageCount.room);
-    // A trip that fell through after she left: say why, and she is home again.
+    // Say whether a visit has paused or failed before acknowledging the notice.
     ref.listenManual(companionSocialProvider.select((s) => s.visitFailure), (_, failure) {
       if (failure == null || !mounted) return;
-      showSocialFailure(_themedContext ?? context, failure);
+      final social = ref.read(companionSocialProvider);
+      final paused = failure == SocialFailure.visitFailed && social.outing != null && social.hasRetryableVisits;
+      showBriefNotice(
+        _themedContext ?? context,
+        paused ? context.l10n.porchVisitStalled : socialFailureText(context.l10n, failure),
+      );
       ref.read(companionSocialProvider.notifier).acknowledgeHomecoming();
     });
     _initiative = ref.read(companionInitiativeProvider);
@@ -554,6 +561,7 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     _voice = VoiceInputController(
       input: _input,
       bridge: ref.read(voiceBridgeProvider),
+      allowRemote: (client) => mounted && ref.read(voiceSettingsProvider.notifier).allowsRemote(client),
       mode: () => ref.read(voiceSettingsProvider.notifier).ready(),
       cloud: (mode) => ref.read(voiceCloudProvider)(mode),
       cloudLikely: () => ref.read(voiceCloudLikelyProvider)(),
@@ -2223,6 +2231,9 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
       final identity = await store.characterIdentity();
       if (!mounted) return;
       setState(() {
+        // A report still waiting is the one who left's: never told under the next one's name.
+        _homecomingId = ref.read(companionSocialProvider).homecoming?.id ?? _homecomingId;
+        _homecomingLine = null;
         _setCharacter(identity.character, identity.key);
         _failure = null;
         _stageRun++;
@@ -2840,6 +2851,7 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
       _logFull = false;
       _savedLightLog = null;
       _savedScreenLines = null;
+      _savedHostScreenLineIds = null;
     });
     _placeForLog();
   }
@@ -3021,6 +3033,22 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     return lines;
   }
 
+  Set<String> _hostScreenLineIds(ChatController controller) {
+    final events = controller.events;
+    final length = events.length;
+    final key = (controller, length, length == 0 ? null : events.first, length == 0 ? null : events.last);
+    final previous = _savedHostScreenLineIds;
+    if (previous != null && previous.key == key) return previous.ids;
+    final ids = {
+      for (final event in events.whereType<AssistantMessageEvent>())
+        if (event.message.id.startsWith(companionScreenLinePrefix) &&
+            companionLogHasVisibleText(companionLogScreenWords(event.message.text)))
+          event.message.id,
+    };
+    _savedHostScreenLineIds = (key: key, ids: ids);
+    return ids;
+  }
+
   Widget _log(String name, {required double bottomInset}) {
     final id = _sessionId;
     final layout = _logFull ? CompanionLogLayout.full : CompanionLogLayout.half;
@@ -3043,12 +3071,7 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
               emotions: _moves.emotionLabels,
               actions: _moves.actionLabels,
               phoneScreenLines: _screenLines(id),
-              hostScreenLineIds: {
-                for (final event in controller.events.whereType<AssistantMessageEvent>())
-                  if (event.message.id.startsWith(companionScreenLinePrefix) &&
-                      companionLogHasVisibleText(companionLogScreenWords(event.message.text)))
-                    event.message.id,
-              },
+              hostScreenLineIds: _hostScreenLineIds(controller),
               artifacts: ref.watch(sessionArtifactsProvider(id)),
               olderToCome: chat.hasMoreHistory,
             ),
@@ -4549,8 +4572,10 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     final appearance = ref.watch(companionAppearanceProvider);
     final roomSurfaces = DshSurfaces.of(context);
     final social = ref.watch(companionSocialProvider);
+    // Told only with her room in front: a page over it, or another of her
+    // pages, keeps the report waiting.
     if (social.homecoming case final postcard?
-        when showStage && _stageReady && _tab == _CompanionTab.room && _homecomingId != postcard.id) {
+        when showStage && _stageReady && _routeShown && _tab == _CompanionTab.room && _homecomingId != postcard.id) {
       _welcomeHome(postcard);
     }
     final activity = _activity;

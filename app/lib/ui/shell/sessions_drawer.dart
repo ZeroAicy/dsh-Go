@@ -10,11 +10,13 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../remote/agent_engine_bar.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../runtime/runtime_bridge.dart';
 import '../../runtime/runtime_state.dart';
 import '../../runtime/local_footprint.dart';
+import '../../state/agent_backend_state.dart';
 import '../../state/bots_state.dart';
 import '../../state/connection_state.dart';
 import '../../state/engine_control.dart';
@@ -22,6 +24,7 @@ import '../../state/hosts_state.dart';
 import '../../state/drawer_view_state.dart';
 import '../../state/session_attention_state.dart';
 import '../../state/session_deletion_state.dart';
+import '../../state/session_list_refresh.dart';
 import '../../state/sessions_state.dart';
 import '../../state/slim_mode_state.dart';
 import '../../state/read_list_identity.dart';
@@ -53,7 +56,10 @@ import '../workspace/text_prompt.dart';
 import '../workspace/workspace_switcher.dart';
 import '../workspace/workspaces_page.dart';
 import 'adaptive/adaptive_layout.dart' show WindowClass;
+import 'account_notice_card.dart';
+import 'auto_resume_banner.dart';
 import 'drawer_top_line.dart';
+import 'drawer/agent_session_list.dart';
 import 'drawer/drawer_actions.dart';
 import 'drawer/drawer_destination.dart';
 import 'drawer/archive_notice.dart';
@@ -119,7 +125,11 @@ class SessionsDrawer extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     void newChat() {
-      ref.read(currentSessionProvider.notifier).select(null);
+      if (ref.read(activeAgentBackendProvider) != null) {
+        unawaited(ref.read(agentChatProvider.notifier).newChat());
+      } else {
+        ref.read(currentSessionProvider.notifier).select(null);
+      }
       onClose();
     }
 
@@ -201,10 +211,20 @@ class SessionsDrawer extends ConsumerWidget {
         padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
         onDetails: () => onOpen(DrawerDestination.engine),
       ),
+      AutoResumeBanner(
+        padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+        onOpen: (id) {
+          ref.read(currentSessionProvider.notifier).select(id);
+          onClose();
+        },
+      ),
+      AccountNoticeCard(padding: const EdgeInsets.fromLTRB(10, 0, 10, 8), onLeave: onClose),
       SessionSearchBar(
         onClose: onClose,
         trailing: switcher ? null : _ViewOptionsKey(onClose: onClose, besideSearch: true),
       ),
+      // Whose conversations the list below is.
+      AgentEngineBar(onLeave: onClose),
       // 伙伴小屋 has a fixed place here, whatever list or host is showing.
       if (companion)
         CompanionDrawerRow(
@@ -470,7 +490,11 @@ class _SessionList extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = context.l10n;
+    if (ref.watch(activeAgentBackendProvider) != null) return AgentSessionDrawerList(onClose: onClose);
     final sessions = ref.watch(sessionsProvider);
+    if (TickerMode.valuesOf(context).enabled && ModalRoute.isCurrentOf(context) != false) {
+      ref.watch(sessionListRefreshProvider(SessionArchiveFilter.active));
+    }
     final identity = ref.watch(readListIdentityProvider);
     final workspace = ref.watch(selectedWorkspaceProvider);
     // Null while loading, or while a selected workspace's members haven't

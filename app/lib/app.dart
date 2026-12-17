@@ -18,10 +18,13 @@ import 'performance/performance_state.dart';
 import 'performance/refresh_rate.dart';
 import 'remote/remote_background.dart';
 import 'state/app_info.dart';
+import 'state/exec_host_bridge_state.dart' show execHostBridgeStatusProvider;
 import 'state/appearance_state.dart';
+import 'state/live_activity_state.dart' show liveActivityProvider;
 import 'state/locale_state.dart';
 import 'state/notify_state.dart' show notifyChannelProvider;
 import 'state/star_prompt.dart' show starPromptGateProvider, starPromptProvider;
+import 'state/talk_days_state.dart' show talkDaysProvider;
 import 'state/tile_style_state.dart';
 import 'state/visit_days_state.dart' show visitDaysProvider;
 import 'ui/chat/dsh_ui/dsh_ui_model.dart' show DshUiAppAccent;
@@ -108,8 +111,10 @@ class _DshAppState extends ConsumerState<DshApp> with WidgetsBindingObserver {
   void didChangeLocales(List<Locale>? locales) {
     if (ref.read(appLanguageProvider) != AppLanguage.system) return;
     setState(() {});
-    // Android re-registers the notification channels under the new language.
-    unawaited(ref.read(notifyChannelProvider).status());
+    // Android re-registers the notification channels (including `dsh-live`) under the new language.
+    final channel = ref.read(notifyChannelProvider);
+    unawaited(channel.status());
+    unawaited(channel.refreshChannels());
   }
 
   /// Decoded pet sheets nobody pins and cached avatar stills go, as Flutter's
@@ -199,8 +204,10 @@ class _DshAppState extends ConsumerState<DshApp> with WidgetsBindingObserver {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted) return;
           // Providers refresh before this build switches appL10n: redo the
-          // activity titles in the new language.
+          // activity titles and live activity strings in the new language.
           ref.invalidate(runActivityProvider);
+          ref.invalidate(liveActivityProvider);
+          unawaited(ref.read(notifyChannelProvider).refreshChannels(locale: locale.languageCode));
           _rebuildAll();
         });
       }
@@ -225,9 +232,16 @@ class _DshAppState extends ConsumerState<DshApp> with WidgetsBindingObserver {
       ref.watch(companionPhoneSessionsBridgeProvider);
       ref.watch(phoneOperatorBridgeProvider);
     }
+    if (Platform.isAndroid || Platform.operatingSystem == 'ohos') {
+      ref.listen(execHostBridgeStatusProvider, (_, _) {});
+    }
     ref.watch(companionAlwaysOnOwnerProvider);
-    // Each day the app is opened counts for 来过的日子, from the first launch on.
-    if (widget.home == null) ref.listen(visitDaysProvider, (_, _) {});
+    // Each day the app is opened counts for 来过的日子, from the first launch on;
+    // and the turns of 过去一年的对话 count from launch, before anything is sent.
+    if (widget.home == null) {
+      ref.listen(visitDaysProvider, (_, _) {});
+      ref.listen(talkDaysProvider, (_, _) {});
+    }
     if (ref.watch(companionResidencyProvider.select((s) => s.enabled))) {
       ref.watch(petOverlayBridgeProvider);
     }

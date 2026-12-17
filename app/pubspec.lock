@@ -168,6 +168,13 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "0.8.0"
+  dsh_agent_host:
+    dependency: "direct main"
+    description:
+      path: "../runtime/agent-host"
+      relative: true
+    source: path
+    version: "0.0.0"
   dsh_client:
     dependency: "direct main"
     description:
@@ -930,7 +937,7 @@ packages:
     source: hosted
     version: "2.4.1"
   shared_preferences_platform_interface:
-    dependency: "direct dev"
+    dependency: "direct main"
     description:
       name: shared_preferences_platform_interface
       sha256: "649dc798a33931919ea356c4305c2d1f81619ea6e92244070b520187b5140ef9"

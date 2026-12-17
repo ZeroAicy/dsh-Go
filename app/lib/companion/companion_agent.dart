@@ -24,6 +24,7 @@ import '../state/models_state.dart';
 import '../state/read_list_identity.dart';
 import '../state/run_pulse.dart' show estimateTokens;
 import '../state/settings_state.dart';
+import '../state/talk_days_state.dart';
 import 'companion_agent_loop.dart';
 import 'companion_agent_phone_tools.dart';
 import 'companion_agent_photo_tools.dart';
@@ -395,7 +396,10 @@ class CompanionAgent extends ChangeNotifier {
       final selected = await bindings.existingForCharacter(host, sourceKey ?? _visit?.characterSourceKey);
       if (!current()) throw const DshClosedException('Companion Host route changed');
       if (selected == null) return forMemory ? _memoryTransport?.call() ?? phone : phone;
-      final capability = await client.readCompanionAuxiliaryCapability(selected.sessionId);
+      final capability = await client.readCompanionAuxiliaryCapability(
+        selected.sessionId,
+        cacheScope: forMemory ? scope : null,
+      );
       if (capability == null || !capability.supported) {
         return phoneOrFail(const CompanionHostError(CompanionHostFailure.unavailable));
       }
