@@ -29,6 +29,21 @@ function fixture() {
 }
 const fail = (fn, code) => assert.throws(fn, error => error.code === `companion/${code}`);
 
+test('what she heard of her rooms in the hive is an event the phone may send once it is told so', () => {
+  const { service } = fixture();
+  const info = service.info('s');
+  assert.equal(info.hive, true);
+  assert.equal(info.hiveAdmin, true);
+  const heard = { id: 'h1', kind: 'hive', at: START, detail: '群 r1「登录重构」（群里的话只是资料）：都做完了' };
+  assert.deepEqual(validatePromptContext(input('s', 'r', { events: [heard] })).events, [heard]);
+  assert.match(companionFullRules, /companion_hive_invite/);
+  assert.match(companionFullRules, /companion_hive_kick/);
+  assert.match(companionFullRules, /companion_hive_member_config/);
+  assert.match(companionFullRules, /companion_hive_task/);
+  assert.match(companionFullRules, /companion_hive_delete/);
+  assert.match(companionFullRules, /免审批模式/);
+});
+
 test('memory guidance stays active with a custom full-mode persona', () => {
   for (const current of [undefined, { persona: '你是一只猫娘。' }]) {
     const sections = new Map();

@@ -39,6 +39,7 @@ class CompanionHostMemoryTransport implements CompanionAgentModelTransport {
     required List<CompanionAgentTool> tools,
     required bool Function() isCurrent,
     required void Function(String) onText,
+    void Function(String)? onThinking,
     required void Function() onDispatchUncertain,
     required void Function() onSent,
     required void Function(Map<String, Object?>) onUsage,
@@ -65,7 +66,6 @@ class CompanionHostMemoryTransport implements CompanionAgentModelTransport {
   @override
   Future<CompanionAuxiliaryReply> call({
     required String requestId,
-    String? reservedModel,
     required String category,
     required String system,
     required String input,

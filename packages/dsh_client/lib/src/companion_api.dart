@@ -390,6 +390,8 @@ class CompanionPromptCapability {
     this.phoneMemory = false,
     int? phoneMemoryVersion,
     this.selectedPage = false,
+    this.hive = false,
+    this.hiveAdmin = false,
     this.chatUsage = false,
   }) : phoneMemoryVersion = phoneMemoryVersion ?? (phoneMemory ? 2 : 0);
   final String instanceId;
@@ -415,6 +417,13 @@ class CompanionPromptCapability {
 
   /// This bridge accepts a shared page in the matching request-only sidecar.
   final bool selectedPage;
+
+  /// This bridge takes the hive tools of the phone and what she heard of her rooms.
+  final bool hive;
+
+  /// This bridge also allows the extended hive admin tools (invite, kick,
+  /// member_config, task, delete) over the session-tools channel.
+  final bool hiveAdmin;
 
   /// Owner-only observations for marked ordinary chat calls. This is not
   /// complete billing coverage for background, compaction, or other agents.
@@ -443,6 +452,7 @@ class CompanionPromptCapability {
                 map['phoneMemoryVersion'] is! int ||
                 (map['phoneMemoryVersion'] as int) < 2)) ||
         (map.containsKey('chatUsage') && map['chatUsage'] is! bool) ||
+        (map.containsKey('hiveAdmin') && map['hiveAdmin'] is! bool) ||
         (memoryMode == 'phone' && map['phoneMemory'] != true) ||
         (map.containsKey('memoryEpoch') &&
             (memoryEpoch == null || memoryEpoch < 0 || memoryEpoch > 9007199254740991)) ||
@@ -459,6 +469,8 @@ class CompanionPromptCapability {
       phoneMemory: map['phoneMemory'] == true,
       phoneMemoryVersion: map['phoneMemoryVersion'] as int?,
       selectedPage: map['selectedPage'] == true,
+      hive: map['hive'] == true,
+      hiveAdmin: map['hiveAdmin'] == true,
       chatUsage: map['chatUsage'] == true,
     );
   }

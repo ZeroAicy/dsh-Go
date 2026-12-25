@@ -227,7 +227,7 @@ class CompanionAlwaysOnOwner {
                     ? companionSaidText(row['text']! as String)
                     : companionWithoutMarks(row['text']! as String))
                 case final text when text.isNotEmpty)
-              {'id': row['id'], 'role': row['role'], 'text': text},
+              {'id': row['id'], 'role': row['role'], 'text': text, 'note': ?_screenLineNote(row)},
         ],
         if (!active) 'problem': appL10n.companionFloatSetup,
       };
@@ -243,6 +243,18 @@ class CompanionAlwaysOnOwner {
       return {'sent': accepted, if (!accepted || generation != _generation) 'problem': appL10n.companionFloatCheckTurn};
     }
     return null;
+  }
+
+  /// Where and when an earlier line about the screen was said, over it in her
+  /// talk: 「抖音 · 14:32」. Null for the rest of what they said.
+  static String? _screenLineNote(MemoryRow row) {
+    if (row['role'] != 'assistant' || !(row['id']! as String).startsWith(companionScreenLinePrefix)) return null;
+    final offset = Duration(minutes: row['offset_minutes'] as int? ?? 0);
+    final at = DateTime.fromMillisecondsSinceEpoch(row['said_at_utc']! as int, isUtc: true).add(offset);
+    final now = DateTime.now().toUtc().add(offset);
+    String two(int value) => value.toString().padLeft(2, '0');
+    final day = at.year == now.year && at.month == now.month && at.day == now.day ? '' : '${at.month}/${at.day} ';
+    return [?row['screen_app_label'] as String?, '$day${two(at.hour)}:${two(at.minute)}'].join(' · ');
   }
 
   void _receive(CompanionResidentInput input) {
@@ -597,7 +609,8 @@ class _ResidentUi
         CompanionInitiativeRoom,
         CompanionAgentAmbientUi,
         CompanionAgentNotificationUi,
-        CompanionAgentNoticeUi {
+        CompanionAgentNoticeUi,
+        CompanionTellingUi {
   _ResidentUi(this.owner);
   final CompanionAlwaysOnOwner owner;
   @override
@@ -615,6 +628,23 @@ class _ResidentUi
   @override
   Future<bool> deliverFollowup({required String id, required String text}) =>
       owner.channel.deliver(epoch: owner._status.epoch, name: owner._name, text: text, id: id);
+  @override
+  bool get canTell =>
+      owner.active &&
+      !owner.agent.running &&
+      owner._voices.isEmpty &&
+      owner._voicePreparations.isEmpty &&
+      (presentationAvailable || owner._status.notificationAvailable);
+  @override
+  Future<bool> tell(CompanionTelling telling) async {
+    final (:id, :text, note: _, :emotion) = telling;
+    if (presentationAvailable && await presentLine(id: 'hive:$id', text: text, emotion: emotion, speak: true)) return true;
+    try {
+      return await deliverFollowup(id: 'hive:$id', text: text);
+    } on PlatformException {
+      return false;
+    }
+  }
   @override
   Future<bool> deliverNotice({required String id, required String text, required int noticeEpoch}) => owner.channel
       .deliver(epoch: owner._status.epoch, name: owner._name, text: text, id: id, noticeEpoch: noticeEpoch);

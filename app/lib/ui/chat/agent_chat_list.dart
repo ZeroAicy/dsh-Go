@@ -3,12 +3,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
+import '../../plugins/native/native_state.dart';
 import '../../state/agent_backend_state.dart';
 import '../../state/attachments.dart' show splitUploadedFiles;
 import '../../state/chat_state.dart' show CommandNotice, PendingPrompt, SendMode;
 import '../../state/settings_state.dart';
 import '../common/bleed.dart';
 import '../features/feature_format.dart' show formatWhen;
+import '../plugins/native/native_message_scope.dart';
 import '../theme/theme.dart';
 import 'agent/agent_cards.dart';
 import 'agent/agent_images.dart';
@@ -21,6 +23,7 @@ import 'widgets/change_card.dart';
 import 'widgets/command_row.dart';
 import 'widgets/message_stamp.dart';
 import 'widgets/notice_row.dart';
+import 'widgets/peer_message.dart';
 import 'widgets/question_card.dart';
 import 'widgets/tool_row.dart';
 import 'widgets/turn_footnote.dart';
@@ -43,10 +46,12 @@ class AgentChatList extends ConsumerStatefulWidget {
     this.pending,
     this.onRespond,
     this.onAllowAlways,
+    this.onAllowForSession,
     this.onAnswer,
     this.onDismissQuestion,
     this.onOpenSubagent,
     this.onQuote,
+    this.onSecondLook,
     this.onOpenTurn,
     this.toTop,
     this.readOnly = false,
@@ -54,6 +59,8 @@ class AgentChatList extends ConsumerStatefulWidget {
     this.topPadding = 0,
     this.bottomPadding = 0,
     this.scrolledUnder,
+    this.sessionId,
+    this.backend = 'dsh',
   });
 
   final List<ChatItem> items;
@@ -67,12 +74,16 @@ class AgentChatList extends ConsumerStatefulWidget {
   final PendingPrompt? pending;
   final ApprovalResponder? onRespond;
   final ApprovalAllowAll? onAllowAlways;
+  final ApprovalAllowForSession? onAllowForSession;
   final QuestionResponder? onAnswer;
   final Future<void> Function(UserQuestionRequest request)? onDismissQuestion;
   final SubagentOpener? onOpenSubagent;
 
   /// 「引用」 on a message: the passage above the composer, as DSH's.
   final ValueChanged<String>? onQuote;
+
+  /// 「叫别的 Agent 看看」, for the last reply.
+  final VoidCallback? onSecondLook;
 
   /// A turn's footnote tapped: where the turn's steps are (DSH opens its
   /// trajectory there).
@@ -102,6 +113,12 @@ class AgentChatList extends ConsumerStatefulWidget {
   /// Set to how far content has scrolled under the header (0..1), as
   /// [ChatList.scrolledUnder].
   final ValueNotifier<double>? scrolledUnder;
+
+  /// Canonical `ext:<backend>:<sessionId>` scope for native message menus and fences.
+  final String? sessionId;
+
+  /// Active external agent backend id (`claude`, `codex`, `acp:agy`, …).
+  final String backend;
 
   @override
   ConsumerState<AgentChatList> createState() => _AgentChatListState();
@@ -305,29 +322,49 @@ class _AgentChatListState extends ConsumerState<AgentChatList> {
 
   Widget _reply(AssistantChatItem item, {required bool showActions, TurnTrace? footnote}) {
     final stamp = replyStampOf(item);
-    return AssistantMessage(
-      // A reply that has not begun ([_shown]): mounted with nothing to
-      // show, so it reveals its first words, and no dots in between.
-      item: item.streaming && item.text.trim().isEmpty && item.reasoning.trim().isEmpty
-          ? AssistantChatItem(id: item.id, rowKey: item.rowKey, text: '', reasoning: '')
-          : item,
-      showActions: showActions,
-      onQuote: widget.readOnly ? null : widget.onQuote,
-      footnote: footnote == null ? null : TurnFootnote(trace: footnote, onTap: widget.onOpenTurn),
-      onTap: stamp == null ? null : () => _toggleStamp(item.key),
-      stamp: stamp == null ? null : MessageStampLine(id: item.key, open: _stamp, label: stamp),
+    return _AgentReplyScope(
+      sessionId: widget.sessionId,
+      messageId: item.id,
+      backend: widget.backend,
+      builder: (fenceKey) => AssistantMessage(
+        key: fenceKey.isEmpty ? null : ValueKey('agent-reply|${item.id}|$fenceKey'),
+        // A reply that has not begun ([_shown]): mounted with nothing to
+        // show, so it reveals its first words, and no dots in between.
+        item: item.streaming && item.text.trim().isEmpty && item.reasoning.trim().isEmpty
+            ? AssistantChatItem(id: item.id, rowKey: item.rowKey, text: '', reasoning: '')
+            : item,
+        showActions: showActions,
+        onQuote: widget.readOnly ? null : widget.onQuote,
+        onSecondLook:
+            widget.readOnly || widget.running || !identical(widget.items.whereType<AssistantChatItem>().lastOrNull, item)
+            ? null
+            : widget.onSecondLook,
+        footnote: footnote == null ? null : TurnFootnote(trace: footnote, onTap: widget.onOpenTurn),
+        onTap: stamp == null ? null : () => _toggleStamp(item.key),
+        stamp: stamp == null ? null : MessageStampLine(id: item.key, open: _stamp, label: stamp),
+      ),
     );
   }
 
   /// The files sent with a message show as cards, not as the paths the agent reads.
   Widget _sent(UserChatItem item, String key) {
+    final peer = parsePeerDelivery(item.requestId, item.text);
+    if (peer != null) {
+      return PeerMessages(delivery: peer, items: widget.items, attachments: _sentAttachments('u${item.seq}', const []));
+    }
     final (:text, :files) = splitUploadedFiles(item.text);
-    return UserBubble(
-      text: text,
-      attachments: _sentAttachments('u${item.seq}', files),
-      onQuote: widget.readOnly ? null : widget.onQuote,
-      onTap: () => _toggleStamp(key),
-      stamp: MessageStampLine(id: key, open: _stamp, label: () => formatWhen(item.time), end: true),
+    return NativeMessageScope(
+      sessionId: widget.sessionId,
+      messageId: item.requestId ?? 'u${item.seq}',
+      backend: widget.backend,
+      child: UserBubble(
+        item: item,
+        text: text,
+        attachments: _sentAttachments('u${item.seq}', files),
+        onQuote: widget.readOnly ? null : widget.onQuote,
+        onTap: () => _toggleStamp(key),
+        stamp: MessageStampLine(id: key, open: _stamp, label: () => formatWhen(item.time), end: true),
+      ),
     );
   }
 
@@ -361,9 +398,10 @@ class _AgentChatListState extends ConsumerState<AgentChatList> {
           item: item,
           card: card,
           onRespond: respond,
-          onAllowAll: widget.readOnly || !(item.pendingApproval?.offersAllowAlways ?? false)
+          onAllowAlways: widget.readOnly || !(item.pendingApproval?.offersAllowAlways ?? false)
               ? null
               : widget.onAllowAlways,
+          onAllowForSession: widget.readOnly ? null : widget.onAllowForSession,
           onOpenSubagent: widget.onOpenSubagent,
         ),
         item.key,
@@ -372,19 +410,22 @@ class _AgentChatListState extends ConsumerState<AgentChatList> {
         tools: tools,
         live: live,
         onRespond: respond,
-        onAllowAll: widget.readOnly ? null : widget.onAllowAlways,
+        onAllowAlways: widget.readOnly ? null : widget.onAllowAlways,
+        onAllowForSession: widget.readOnly ? null : widget.onAllowForSession,
         onOpenSubagent: widget.onOpenSubagent,
       ),
+      final PeerTalkRow row => PeerTalk(row: row, self: ref.read(agentChatProvider).session?.backendId ?? ''),
       // The list draws the fold itself, with this for the rows inside.
       TurnProcessRow() => const SizedBox.shrink(),
       NoticeRowData(:final item) => NoticeRow(item: item),
-      ChangeCardRow(:final files) => ChangeCard(files: files),
+      ChangeCardRow(:final files) => ChangeCard(files: files, sessionId: widget.sessionId, backend: widget.backend),
       ArtifactCardRow() => const SizedBox.shrink(),
       CommandNoticeRow(:final notice) => CommandRow(notice: notice),
       ApprovalRow(:final request) => ApprovalCard(
         request: request,
         onRespond: respond,
-        onAllowAll: widget.readOnly || !request.offersAllowAlways ? null : widget.onAllowAlways,
+        onAllowAlways: widget.readOnly || !request.offersAllowAlways ? null : widget.onAllowAlways,
+        onAllowForSession: widget.readOnly ? null : widget.onAllowForSession,
       ),
       QuestionRow(:final request) => agentQuestionCard(
         request: request,
@@ -392,5 +433,36 @@ class _AgentChatListState extends ConsumerState<AgentChatList> {
         onDismiss: widget.onDismissQuestion ?? (_) async {},
       ),
     };
+  }
+}
+
+/// Provides [NativeMessageScope] around an external-agent reply and refreshes
+/// its markdown tree once `message.fences` contributions load or toggle.
+class _AgentReplyScope extends ConsumerWidget {
+  const _AgentReplyScope({
+    required this.sessionId,
+    required this.messageId,
+    required this.backend,
+    required this.builder,
+  });
+
+  final String? sessionId;
+  final String messageId;
+  final String backend;
+  final Widget Function(String fenceKey) builder;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final fenceKey = ref.watch(nativeBridgeProvider) == null
+        ? ''
+        : ref.watch(
+            nativeMessageFencesProvider(backend).select((fences) => fences.map((f) => '${f.package}/${f.id}').join(',')),
+          );
+    return NativeMessageScope(
+      sessionId: sessionId,
+      messageId: messageId,
+      backend: backend,
+      child: builder(fenceKey),
+    );
   }
 }

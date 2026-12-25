@@ -529,4 +529,231 @@ void main() {
     expect(notices.map((n) => (n.kind, n.text)), [('warning', 'retry 2'), ('interrupted', '')]);
     expect(transcript.items.map((i) => i.key).toSet(), hasLength(transcript.items.length));
   });
+
+  test('permission options read label with fallback to name and expose allowAlwaysLabel', () {
+    final transcript = AgentTranscript()
+      ..reset([
+        turnStart(),
+        call(2, 't1', 'Bash', {'command': 'npm test'}),
+        {
+          'type': 'permission.request',
+          'request': {
+            'requestId': 'p1',
+            'toolName': 'Bash',
+            'callId': 't1',
+            'options': [
+              {'id': 'once', 'kind': 'allow-once', 'label': 'Allow once'},
+              {'id': 'always', 'kind': 'allow-always', 'label': 'Always allow npm test'},
+              {'id': 'legacy', 'kind': 'reject', 'name': 'Deny legacy'},
+            ],
+          },
+        },
+        call(3, 't2', 'Bash', {'command': 'rm -rf tmp'}),
+        {
+          'type': 'permission.request',
+          'request': {
+            'requestId': 'p2',
+            'toolName': 'Bash',
+            'callId': 't2',
+            'options': [
+              {'id': 'once', 'kind': 'allow-once', 'label': 'Allow once'},
+              {'id': 'always-blank', 'kind': 'allow-always', 'label': '   '},
+            ],
+          },
+        },
+      ]);
+    final p1 = transcript.approvals.singleWhere((a) => a.eventId == 'p1');
+    final p2 = transcript.approvals.singleWhere((a) => a.eventId == 'p2');
+    expect(p1.agentOptions, [
+      (id: 'once', kind: 'allow-once', label: 'Allow once'),
+      (id: 'always', kind: 'allow-always', label: 'Always allow npm test'),
+      (id: 'legacy', kind: 'reject', label: 'Deny legacy'),
+    ]);
+    expect(p1.offersAllowAlways, isTrue);
+    expect(p1.allowAlwaysLabel, 'Always allow npm test');
+    expect(p2.offersAllowAlways, isTrue);
+    expect(p2.allowAlwaysLabel, isNull);
+  });
+
+  test('transcript tracks syntheticBypass across session.ready, mode.changed, and reset', () {
+    final transcript = AgentTranscript()
+      ..reset([
+        {'type': 'session.ready', 'permissionMode': 'bypassPermissions', 'syntheticBypass': true},
+      ]);
+    expect((transcript.mode, transcript.syntheticBypass), ('bypassPermissions', true));
+
+    transcript.apply([
+      {'type': 'mode.changed', 'modeId': 'default'},
+    ]);
+    expect((transcript.mode, transcript.syntheticBypass), ('default', false));
+
+    transcript.apply([
+      {'type': 'mode.changed', 'modeId': 'bypassPermissions', 'synthetic': true},
+    ]);
+    expect((transcript.mode, transcript.syntheticBypass), ('bypassPermissions', true));
+
+    // Also tolerates `mode` key on `mode.changed`.
+    transcript.apply([
+      {'type': 'mode.changed', 'mode': 'plan'},
+    ]);
+    expect((transcript.mode, transcript.syntheticBypass), ('plan', false));
+
+    transcript.reset(const []);
+    expect((transcript.mode, transcript.syntheticBypass), (null, false));
+  });
+
+  test('turn.start enters running from disposed and non-idle statuses while preserving requires-action', () {
+    final transcript = AgentTranscript()
+      ..reset([
+        {'type': 'session.status', 'status': 'disposed'},
+      ]);
+    expect(transcript.running, isFalse);
+
+    transcript.apply([turnStart(1)]);
+    expect((transcript.status, transcript.running), ('running', true));
+
+    transcript.apply([
+      {'type': 'session.status', 'status': 'requires-action'},
+      turnStart(2),
+    ]);
+    expect((transcript.status, transcript.running), ('requires-action', true));
+
+    transcript.apply([turnEnd('completed', 2)]);
+    expect((transcript.status, transcript.running), ('idle', false));
+  });
+
+  test('active streaming and tool events recover running after trimmed turn.start or out-of-order idle', () {
+    // Mid-turn reset whose log was trimmed past turn.start: streaming draft restores running.
+    final trimmed = AgentTranscript()
+      ..reset([
+        {'type': 'assistant.attempt.start', 'attemptId': 'a1', 'turn': 1, 'step': 2, 'time': 2},
+        {
+          'type': 'assistant.delta',
+          'attemptId': 'a1',
+          'index': 0,
+          'time': 3,
+          'delta': {'kind': 'reasoning', 'text': 'thinking...'},
+        },
+      ]);
+    expect((trimmed.status, trimmed.running), ('running', true));
+    trimmed.apply([turnEnd('completed', 1)]);
+    expect((trimmed.status, trimmed.running), ('idle', false));
+
+    // Out-of-order session.status: idle while turn keeps streaming deltas / tools recovers immediately.
+    final transcript = AgentTranscript()
+      ..reset([
+        turnStart(1),
+        {'type': 'session.status', 'status': 'idle'},
+      ]);
+    expect(transcript.running, isFalse);
+
+    transcript.apply([
+      {
+        'type': 'assistant.delta',
+        'attemptId': 'a2',
+        'index': 0,
+        'time': 4,
+        'delta': {'kind': 'reasoning', 'text': 'still going'},
+      },
+    ]);
+    expect((transcript.status, transcript.running), ('running', true));
+
+    transcript.apply([
+      {'type': 'session.status', 'status': 'idle'},
+      call(5, 't1', 'Bash', {'command': 'ls'}),
+    ]);
+    expect((transcript.status, transcript.running), ('running', true));
+
+    transcript.apply([
+      {'type': 'session.status', 'status': 'idle'},
+      {'type': 'tool.output', 'callId': 't1', 'text': 'out'},
+    ]);
+    expect((transcript.status, transcript.running), ('running', true));
+
+    transcript.apply([
+      {'type': 'session.status', 'status': 'idle'},
+      {
+        'type': 'assistant.delta',
+        'attemptId': 'a3',
+        'index': 0,
+        'time': 6,
+        'delta': {'kind': 'tool-args', 'callId': 't2', 'name': 'Write', 'partialJson': '{"file_path":"a.dart"'},
+      },
+    ]);
+    expect((transcript.status, transcript.running), ('running', true));
+
+    transcript.apply([turnEnd('completed', 1)]);
+    expect((transcript.status, transcript.running), ('idle', false));
+  });
+
+  test('settled, late, background, subagent, and disposed events never cause false running', () {
+    final transcript = AgentTranscript()
+      ..reset([
+        turnStart(1),
+        {'type': 'assistant.attempt.start', 'attemptId': 'a1', 'turn': 1, 'step': 1, 'time': 2},
+        {
+          'type': 'assistant.message',
+          'seq': 1,
+          'attemptId': 'a1',
+          'time': 3,
+          'canonical': true,
+          'blocks': [
+            {'type': 'text', 'text': 'done'},
+          ],
+        },
+        call(2, 't1', 'Bash', {'command': 'echo ok'}),
+        result(3, 't1', text: 'ok'),
+        turnEnd('completed', 1),
+      ]);
+    expect(transcript.running, isFalse);
+
+    // Late deltas/output on settled rows, background task output, and subagent lane calls stay idle.
+    transcript.apply([
+      {
+        'type': 'assistant.delta',
+        'attemptId': 'a1',
+        'index': 0,
+        'time': 4,
+        'delta': {'kind': 'text', 'text': 'late'},
+      },
+      {
+        'type': 'assistant.delta',
+        'attemptId': 'a1',
+        'index': 0,
+        'time': 5,
+        'delta': {'kind': 'tool-args', 'callId': 't1', 'name': 'Bash', 'partialJson': '{}'},
+      },
+      {'type': 'tool.output', 'callId': 't1', 'text': 'late output'},
+      {'type': 'task.start', 'taskId': 'bg1', 'kind': 'shell', 'description': 'watch', 'time': 6},
+      {'type': 'task.output', 'taskId': 'bg1', 'text': 'tick', 'time': 7},
+      call(4, 'sub1', 'Read', {'file_path': 'a.dart'}, parent: 'lane1'),
+    ]);
+    expect((transcript.status, transcript.running), ('idle', false));
+
+    // Explicit session.status: idle without turn.end (e.g. backend systemError) settles to idle.
+    transcript.apply([
+      turnStart(2),
+      {'type': 'session.status', 'status': 'idle'},
+    ]);
+    expect((transcript.status, transcript.running), ('idle', false));
+
+    // requires-action and disposed are not clobbered by streaming deltas.
+    transcript.apply([
+      {'type': 'session.status', 'status': 'requires-action'},
+      {'type': 'assistant.attempt.start', 'attemptId': 'a2', 'turn': 2, 'step': 1, 'time': 8},
+    ]);
+    expect(transcript.status, 'requires-action');
+
+    transcript.apply([
+      {'type': 'session.status', 'status': 'disposed'},
+      {
+        'type': 'assistant.delta',
+        'attemptId': 'a2',
+        'index': 0,
+        'time': 9,
+        'delta': {'kind': 'text', 'text': 'late after dispose'},
+      },
+    ]);
+    expect((transcript.status, transcript.running), ('disposed', false));
+  });
 }

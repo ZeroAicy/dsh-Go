@@ -2,6 +2,7 @@
 // never reconnect, retry an input, or choose another backend.
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { BadAnswer } from './asks.js';
 import { AgentError } from './hub.js';
 
 const MAX_MESSAGE = 4 * 1024 * 1024;
@@ -82,6 +83,45 @@ function channelIdOf(message, optional = false) {
   return id;
 }
 
+function parseMemberSpec(raw, { allowFirst = false } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw bad('each member must be an object');
+  const agent = str(raw.agent, 128)?.trim();
+  if (!agent) throw bad('member.agent is required');
+  let name;
+  if (raw.name !== undefined && raw.name !== null) {
+    name = str(raw.name, 1024);
+    if (name === undefined) throw bad('member.name must be a string');
+  }
+  let cwd;
+  if (raw.cwd !== undefined && raw.cwd !== null) {
+    const rawCwd = str(raw.cwd);
+    if (rawCwd === undefined) throw bad('member.cwd must be a string');
+    const trimmed = rawCwd.trim();
+    if (trimmed) cwd = agent.includes('@') ? trimmed : folderOf(trimmed);
+  }
+  const optStr = (field, max) => {
+    if (raw[field] === undefined || raw[field] === null) return undefined;
+    const val = str(raw[field], max);
+    if (val === undefined) throw bad(`member.${field} must be a string`);
+    return val.trim() || undefined;
+  };
+  const mode = optStr('mode', 128);
+  const model = optStr('model', 256);
+  const effort = optStr('effort', 128);
+  const session = optStr('session', 1024);
+  if (allowFirst && raw.first !== undefined && typeof raw.first !== 'boolean') throw bad('member.first must be a boolean');
+  return {
+    agent,
+    ...(name !== undefined && name.trim() ? { name: name.trim() } : {}),
+    ...(cwd ? { cwd } : {}),
+    ...(mode ? { mode } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(session ? { session } : {}),
+    ...(allowFirst && raw.first !== undefined ? { first: raw.first } : {}),
+  };
+}
+
 /** Default unary snapshot: briefly borrow an attachment and retain no listener. */
 export async function agentSnapshot(hub, key) {
   const attach = await hub.prepareAttachment(key);
@@ -96,6 +136,183 @@ export function createAgentCommands(hub, {
   catalog = async (backend, { cwd, locale }) => ({ sessions: await hub.sessions(backend, { cwd, locale }) }),
 } = {}) {
   return {
+    /** `defaults`: agent -> {model?, mode?, effort?}, for sessions agents open for each other. */
+    async 'peer-defaults'(message) {
+      const { defaults } = message;
+      if (!defaults || typeof defaults !== 'object' || Array.isArray(defaults) || Object.keys(defaults).length > 64) throw bad('defaults is required');
+      await hub.keepPeerDefaults(defaults);
+      return {};
+    },
+    // Rooms (rooms.js): what they look like is read from their feeds.
+    async 'room-open'(message) {
+      const text = str(message.text, 100_000);
+      if (!text?.trim()) throw bad('text and agents are required');
+      let members, agents;
+      if (message.members !== undefined) {
+        if (!Array.isArray(message.members) || message.members.length === 0 || message.members.length > 16) {
+          throw bad('members must be a non-empty array of at most 16 items');
+        }
+        members = message.members.map(item => parseMemberSpec(item, { allowFirst: true }));
+        agents = members.map(item => item.agent);
+      } else {
+        agents = message.agents;
+        if (!Array.isArray(agents) || agents.length === 0 || agents.length > 16 || agents.some(id => !str(id, 128))) {
+          throw bad('text and agents are required');
+        }
+      }
+      const folders = Object.fromEntries(Object.entries(message.folders ?? {}).filter(([host, cwd]) => str(host, 64) && str(cwd)));
+      if (message.modes !== undefined && (!message.modes || typeof message.modes !== 'object' || Array.isArray(message.modes))) {
+        throw bad('modes must be an object');
+      }
+      const modes = Object.fromEntries(Object.entries(message.modes ?? {}).filter(([agent, mode]) => str(agent, 128) && str(mode, 128)));
+      const first = Array.isArray(message.first) ? message.first.filter(id => agents.includes(id)) : [];
+      return {
+        room: await hub.rooms.open({
+          title: str(message.title, 200)?.trim(),
+          agents,
+          ...(members ? { members } : {}),
+          cwd: folderOf(str(message.cwd)) || homedir(),
+          folders,
+          ...(Object.keys(modes).length > 0 ? { modes } : {}),
+          each: message.each === true,
+          first,
+          text,
+        }),
+      };
+    },
+    async 'room-say'(message) {
+      const text = str(message.text, 100_000);
+      if (!text?.trim()) throw bad('text is required');
+      // `files`: [{name, mediaType, data}] with base64 data (room-files.js). An older host does not read them.
+      await hub.rooms.say({ room: str(message.room, 64), to: str(message.to, 128), text, ...(message.files === undefined ? {} : { files: message.files }) });
+      return {};
+    },
+    // The bytes of a file said in a room, from the host that kept them.
+    async 'room-file'(message) {
+      const room = str(message.room, 64), id = str(message.file, 64);
+      if (!room || !id) throw bad('room and file are required');
+      return fitting(message, await hub.rooms.file({ room, id }), 'too-large', 'file');
+    },
+    // The bytes of a file a finished task listed as made, from the host where it was made.
+    async 'room-made'(message) {
+      const room = str(message.room, 64), task = str(message.task, 64), path = str(message.path, 4096);
+      if (!room || !task || !path) throw bad('room, task and path are required');
+      return fitting(message, await hub.rooms.made({ room, task, path }), 'too-large', 'file');
+    },
+    async 'room-add'(message) {
+      const title = str(message.title, 1000);
+      if (!title?.trim()) throw bad('title is required');
+      await hub.rooms.add({ room: str(message.room, 64), title: title.trim(), to: str(message.to, 128) });
+      return {};
+    },
+    async 'room-assign'(message) {
+      await hub.rooms.assign({ room: str(message.room, 64), task: str(message.task, 64), to: str(message.to, 128) });
+      return {};
+    },
+    async 'room-answer'(message) {
+      const text = str(message.text, 100_000);
+      if (!text?.trim()) throw bad('text is required');
+      await hub.rooms.answer({ room: str(message.room, 64), task: str(message.task, 64), text });
+      return {};
+    },
+    async 'room-stop'(message) {
+      await hub.rooms.stop({ room: str(message.room, 64) });
+      return {};
+    },
+    async 'room-seat-mode'(message) {
+      const room = str(message.room, 64), seat = str(message.seat, 128), mode = str(message.mode, 128);
+      if (!room || !seat || !mode?.trim()) throw bad('room, seat and mode are required');
+      await hub.rooms.setSeatMode({ room, seat, mode: mode.trim() });
+      return {};
+    },
+    async 'room-seat-remove'(message) {
+      const room = str(message.room, 64), seat = str(message.seat, 128);
+      if (!room || !seat) throw bad('room and seat are required');
+      await hub.rooms.removeSeat({ room, seat });
+      return {};
+    },
+    async 'room-seat-rename'(message) {
+      const room = str(message.room, 64), seat = str(message.seat, 128);
+      if (!room || !seat || typeof message.name !== 'string') throw bad('room, seat and name are required');
+      const name = str(message.name, 1024);
+      if (name === undefined) throw bad('name is too long');
+      await hub.rooms.renameSeat({ room, seat, name });
+      return {};
+    },
+    async 'room-seat-add'(message) {
+      const room = str(message.room, 64);
+      if (!room) throw bad('room is required');
+      if (!Array.isArray(message.members) || message.members.length === 0 || message.members.length > 16) {
+        throw bad('members must be a non-empty array of at most 16 items');
+      }
+      const members = message.members.map(item => parseMemberSpec(item));
+      return hub.rooms.addSeat({ room, members });
+    },
+    async 'room-seat-config'(message) {
+      const room = str(message.room, 64), seat = str(message.seat, 128);
+      if (!room || !seat) throw bad('room and seat are required');
+      const patch = { room, seat };
+      for (const [field, max] of [['name', 1024], ['model', 256], ['effort', 128], ['cwd', 4096], ['mode', 128]]) {
+        if (!Object.hasOwn(message, field) || message[field] === undefined) continue;
+        if (message[field] === null) { patch[field] = null; continue; }
+        const value = str(message[field], max);
+        if (value === undefined) throw bad(`${field} must be a string or null`);
+        patch[field] = value;
+      }
+      if (Object.hasOwn(message, 'agent') && message.agent !== undefined) {
+        const agent = str(message.agent, 128)?.trim();
+        if (!agent) throw bad('agent must be a non-empty string');
+        patch.agent = agent;
+      }
+      if (Object.hasOwn(message, 'session') && message.session !== undefined) {
+        const session = str(message.session, 1024)?.trim();
+        if (!session) throw bad('session must be a non-empty string');
+        patch.session = session;
+      }
+      if (Object.hasOwn(message, 'reset') && message.reset !== undefined) {
+        if (typeof message.reset !== 'boolean') throw bad('reset must be a boolean');
+        patch.reset = message.reset;
+      }
+      return hub.rooms.configureSeat(patch);
+    },
+    async 'room-seat-rebind'(message) {
+      const room = str(message.room, 64), seat = str(message.seat, 128);
+      if (!room || !seat) throw bad('room and seat are required');
+      const patch = { room, seat };
+      const agent = str(message.agent, 128)?.trim() || undefined;
+      const session = str(message.session, 1024)?.trim() || undefined;
+      const cwd = str(message.cwd)?.trim() || undefined;
+      const mode = str(message.mode, 128)?.trim() || undefined;
+      if (agent !== undefined) patch.agent = agent;
+      if (session !== undefined) patch.session = session;
+      if (cwd !== undefined) patch.cwd = cwd;
+      if (mode !== undefined) patch.mode = mode;
+      for (const [field, max] of [['name', 1024], ['model', 256], ['effort', 128]]) {
+        if (!Object.hasOwn(message, field) || message[field] === undefined) continue;
+        if (message[field] === null) { patch[field] = null; continue; }
+        const value = str(message[field], max);
+        if (value === undefined) throw bad(`${field} must be a string or null`);
+        patch[field] = value;
+      }
+      if (Object.hasOwn(message, 'reset') && message.reset !== undefined) {
+        if (typeof message.reset !== 'boolean') throw bad('reset must be a boolean');
+        patch.reset = message.reset;
+      }
+      await hub.rooms.rebindSeat(patch);
+      return {};
+    },
+    async 'room-delete'(message) {
+      const room = str(message.room, 64);
+      if (!room) throw bad('room is required');
+      await hub.rooms.delete({ room });
+      return {};
+    },
+    // What a session waits for the person to decide (asks.js): `ask` is the id the hive showed.
+    async 'ask-answer'(message) {
+      const key = str(message.key, 1024), ask = str(message.ask, 1024), option = str(message.option, 512), text = str(message.text, 100_000);
+      if (!key || !ask) throw bad('key and ask are required');
+      try { return await hub.answerAsk(key, ask, { option, text }); } catch (error) { throw error instanceof BadAnswer ? bad(error.message) : error; }
+    },
     async 'custom-agents'() {
       return { agents: await hub.customAgents() };
     },
@@ -128,19 +345,51 @@ export function createAgentCommands(hub, {
       return hub.channels();
     },
     async 'channel-save'(message) {
-      const { name, endpoints, models, key, piProvider } = message;
-      return hub.saveChannel({ channelId: channelIdOf(message, true), name, endpoints, models, key, piProvider });
+      const {
+        name, endpoints, models, key, piProvider,
+        note, modelSlots, authHeader, headers, extraEnv, transport, fallbackIds,
+      } = message;
+      return hub.saveChannel({
+        channelId: channelIdOf(message, true),
+        name, endpoints, models, key, piProvider,
+        note, modelSlots, authHeader, headers, extraEnv, transport, fallbackIds,
+      });
     },
     async 'channel-use'(message) {
-      if (typeof message.on !== 'boolean') throw bad('on must be true or false');
-      return hub.useChannel(channelIdOf(message), str(message.backend, 128) ?? '', message.on);
+      let channelId;
+      let on;
+      if (message.channelId === null) {
+        if (message.on === true) throw bad('channelId is required when on is true');
+        if (message.on !== undefined && message.on !== false) throw bad('on must be true or false');
+        channelId = null;
+        on = false;
+      } else {
+        channelId = channelIdOf(message);
+        if (message.on !== undefined && typeof message.on !== 'boolean') throw bad('on must be true or false');
+        on = message.on ?? true;
+      }
+      if (message.restartLive !== undefined && typeof message.restartLive !== 'boolean') {
+        throw bad('restartLive must be a boolean');
+      }
+      return hub.useChannel(channelId, str(message.backend, 128) ?? '', on, { restartLive: message.restartLive === true });
     },
     async 'channel-remove'(message) {
       return hub.removeChannel(channelIdOf(message));
     },
     async 'channel-models'(message) {
-      const { endpoints, key } = message;
-      return hub.channelModels({ channelId: channelIdOf(message, true), endpoints, key });
+      const { endpoints, key, authHeader, headers } = message;
+      return hub.channelModels({ channelId: channelIdOf(message, true), endpoints, key, authHeader, headers });
+    },
+    async 'channel-test'(message) {
+      const { protocol, baseUrl, key, model, authHeader, headers, probe } = message;
+      return hub.testChannel({
+        channelId: channelIdOf(message, true),
+        protocol: protocol === undefined ? undefined : str(protocol, 64),
+        baseUrl, key, model, authHeader, headers, probe,
+      });
+    },
+    'gateway-status'() {
+      return hub.gatewayStatus();
     },
     async 'channel-dsh'(message) {
       const route = message.route === null ? null : str(message.route, 256);
@@ -148,13 +397,36 @@ export function createAgentCommands(hub, {
       return hub.channelDsh(channelIdOf(message), route);
     },
     async list(message) {
-      return { backends: await hub.list({ locale: message.lang, refresh: message.refresh === true, only: message.only }), live: hub.liveSessions() };
+      const listOpts = {
+        locale: message.lang,
+        refresh: message.refresh === true,
+        only: message.only,
+        mode: message.mode,
+        wsl: message.wsl,
+      };
+      const snapshot = typeof hub.listSnapshot === 'function'
+        ? await hub.listSnapshot(listOpts)
+        : { backends: await hub.list(listOpts) };
+      return {
+        backends: snapshot.backends,
+        live: hub.liveSessions(),
+        ...(snapshot.wsl ? { wsl: snapshot.wsl } : {}),
+      };
+    },
+    async 'backend-path-set'(message) {
+      const backend = str(message.backend, 128);
+      if (!backend) throw bad('backend is required');
+      if (message.path !== undefined && message.path !== null && typeof message.path !== 'string') {
+        throw bad('path must be a string or null');
+      }
+      return hub.setBackendPath(backend, message.path ?? null, { locale: message.lang });
     },
     settings(message) {
-      const { idleMinutes, maxLive } = message;
+      const { idleMinutes, maxLive, scanWsl } = message;
       if (idleMinutes !== undefined && ![0, 5, 10, 30, 60].includes(idleMinutes)) throw bad('idleMinutes must be 0, 5, 10, 30 or 60');
-      if (maxLive !== undefined && (!Number.isInteger(maxLive) || maxLive < 1 || maxLive > 8)) throw bad('maxLive must be an integer from 1 to 8');
-      return hub.settings({ idleMinutes, maxLive });
+      if (maxLive !== undefined && (!Number.isInteger(maxLive) || maxLive < 1 || maxLive > 16)) throw bad('maxLive must be an integer from 1 to 16');
+      if (scanWsl !== undefined && typeof scanWsl !== 'boolean') throw bad('scanWsl must be a boolean');
+      return hub.settings({ idleMinutes, maxLive, scanWsl });
     },
     async sessions(message) {
       return catalog(str(message.backend, 128) ?? '', { cwd: str(message.cwd), locale: message.lang, cached: message.cached === true });
@@ -184,11 +456,14 @@ export function createAgentCommands(hub, {
     async open(message) {
       const backendId = str(message.backend, 128);
       if (!backendId) throw bad('backend is required');
-      const key = await hub.start({ backendId, target: targetOf(message.target), locale: message.lang });
-      return attach(key);
+      const mode = str(message.mode, 128) || undefined;
+      const key = await hub.start({ backendId, target: targetOf(message.target), locale: message.lang, ...(mode ? { mode } : {}) });
+      return message.feed === true ? hub.view(key) : attach(key);
     },
+    // `feed`: the client reads the session's feed over its link, so only the rest is answered.
     async attach(message) {
-      return attach(str(message.key, 1024) ?? '');
+      const key = str(message.key, 1024) ?? '';
+      return message.feed === true ? hub.view(key) : attach(key);
     },
     async close(message) {
       await hub.close(str(message.key, 1024) ?? '');
@@ -222,8 +497,7 @@ export function createAgentCommands(hub, {
       return hub.submission(str(message.key, 1024) ?? '', clientMessageId);
     },
     permission(message) {
-      hub.respondPermission(str(message.key, 1024) ?? '', str(message.requestId, 512) ?? '', decisionOf(message.decision));
-      return {};
+      return hub.respondPermission(str(message.key, 1024) ?? '', str(message.requestId, 512) ?? '', decisionOf(message.decision));
     },
     question(message) {
       const answers = message.answers === null ? null : Array.isArray(message.answers?.answers) ? message.answers : undefined;
@@ -239,8 +513,7 @@ export function createAgentCommands(hub, {
     async mode(message) {
       const mode = str(message.mode, 256);
       if (!mode) throw bad('mode is required');
-      await hub.setMode(str(message.key, 1024) ?? '', mode);
-      return {};
+      return hub.setMode(str(message.key, 1024) ?? '', mode);
     },
     async effort(message) {
       const effort = message.effort === null ? null : str(message.effort, 256);

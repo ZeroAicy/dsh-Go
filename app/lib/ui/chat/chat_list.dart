@@ -16,6 +16,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
 import '../../pets/pet_signals.dart' show petHeadroomProvider;
+import '../../plugins/native/native_state.dart' show nativeMessageFencesProvider;
 import '../../plugins/native/native_surface.dart' show nativeTurnNoteProvider;
 import '../../state/agents_state.dart' show hostSessionsProvider, selectConversation;
 import '../../state/app_notes.dart';
@@ -28,20 +29,25 @@ import '../../state/fork_prompt_receipt.dart' show firstOwnForkPrompt;
 import '../../companion/companion_reply.dart' show companionHasMarks, companionWithoutMarks;
 import '../../companion/companion_state.dart' show companionSessionFilterProvider;
 import '../../state/hosts_state.dart' show HostKind, HostRef, activeHostProvider;
+import '../../state/models_state.dart' show accountRouteFor, deepSeekAccountRoute, modelCatalogProvider;
 import '../../state/regenerate.dart';
 import '../../state/reply_versions_state.dart';
 import '../../state/sessions_state.dart';
 import '../../state/settings_state.dart';
+import '../../ui_config/ui_config.dart' show UiHideItem, uiHiddenProvider;
 import '../common/app_dialog.dart';
 import '../common/bleed.dart';
+import '../hive/second_look_sheet.dart';
 import '../common/fluid_bits.dart';
 import '../common/smooth_size.dart';
 import '../common/ui_trace.dart';
 import '../features/feature_format.dart' show formatWhen;
 import '../pets/pet_perch.dart';
+import '../plugins/native/native_message_scope.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 import '../update/update_sheet.dart' show checkForUpdates;
+import 'agent/agent_mark.dart';
 import 'chat_rows.dart';
 import 'chat_rows_cache.dart';
 import 'media/media_paths.dart';
@@ -60,6 +66,7 @@ import 'widgets/change_card.dart';
 import 'widgets/command_row.dart';
 import 'widgets/message_stamp.dart';
 import 'widgets/notice_row.dart';
+import 'widgets/peer_message.dart';
 import 'widgets/question_card.dart';
 import 'widgets/stream_motion.dart';
 import 'widgets/tool_row.dart';
@@ -171,6 +178,10 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
   /// A failed turn is being run again (see [_noticeAction]).
   bool _rerunning = false;
 
+  /// A `deepseek-official` -> `deepseek-account` switch in flight (guards
+  /// double taps and lets a manual retry during the switch cancel auto-resend).
+  Object? _accountSwitch;
+
   @override
   late final _scroll = _TopBoundedScrollController(_leadingBoundary, _prependCorrection);
   @override
@@ -242,6 +253,7 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
   Duration? _builtMotion;
   Locale? _builtLocale;
   ThemeShapeSpec _builtShapes = const ThemeShapeSpec();
+  String _builtFenceKey = '';
 
   /// The pack's mark between turns and its colour (null without one), which
   /// [_rowFrame] paints into the gap above a turn's first message.
@@ -295,7 +307,7 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
     super.initState();
     widget.toTop?.onTap = _goToTop;
     final reveal = ref.read(chatRevealProvider);
-    if (reveal != null && reveal.sessionId == widget.sessionId && reveal.promptSeq != null) {
+    if (reveal != null && reveal.sessionId == widget.sessionId && (reveal.promptSeq != null || reveal.messageId != null)) {
       if (reveal.host == ref.read(activeHostProvider)) _openingVersion = reveal;
       _afterFrame(() => ref.read(chatRevealProvider.notifier).consumeVersion(reveal));
     }
@@ -326,6 +338,9 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
       widget.toTop?.onTap = _goToTop;
     }
     if (oldWidget.bottomInset != widget.bottomInset && _pinned) _follow();
+    if (oldWidget.sessionId != widget.sessionId) {
+      _accountSwitch = null;
+    }
     // Rows call the callbacks through `widget` when tapped; only whether
     // each is there shapes what they show.
     bool same(Object? a, Object? b) => (a == null) == (b == null);
@@ -765,7 +780,10 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
     // advance the log. Once it passes the prompt, older pages cannot help.
     final cursor = chat.events.firstOrNull?.seq;
     final previous = _versionReadCursor;
-    if (!s.hasMoreHistory || cursor == null || cursor <= reveal.promptSeq! || previous != null && cursor >= previous) {
+    if (!s.hasMoreHistory ||
+        cursor == null ||
+        (reveal.promptSeq != null && cursor <= reveal.promptSeq!) ||
+        previous != null && cursor >= previous) {
       // Leave the ordinary initial split in place and suppress prefetch for
       // this frame too, so a stalled version request is not retried at once.
       _afterFrame(() {
@@ -786,6 +804,23 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
   }
 
   String? _openingVersionKey(ChatReveal reveal) {
+    if (reveal.messageId case final targetId?) {
+      for (final row in _rows) {
+        switch (row) {
+          case AssistantRow(:final item)
+              when item.id == targetId || item.rowKey == targetId || '${item.seq}' == targetId:
+            return row.key;
+          case UserRow(:final item)
+              when item.requestId == targetId || 'u${item.seq}' == targetId || '${item.seq}' == targetId:
+            return row.key;
+          case ToolCallRow(:final item) when item.callId == targetId || '${item.seq}' == targetId:
+            return row.key;
+          default:
+            break;
+        }
+      }
+      return null;
+    }
     String? key;
     for (final row in _rows) {
       if (row case UserRow(:final item)) {
@@ -938,16 +973,23 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
     final shapes = themeStyle.shapes;
     final divider = themeStyle.components.turnDivider;
     final dividerColor = divider == ThemeTurnDivider.none ? null : Theme.of(context).colorScheme.outlineVariant;
+    final fenceKey = ref.watch(
+      nativeMessageFencesProvider('dsh').select(
+        (fences) => fences.map((f) => '${f.package}/${f.id}:${f.languages.join('+')}').join(','),
+      ),
+    );
     if (motion != _builtMotion ||
         locale != _builtLocale ||
         shapes != _builtShapes ||
         divider != _builtDivider ||
-        dividerColor != _builtDividerColor) {
+        dividerColor != _builtDividerColor ||
+        fenceKey != _builtFenceKey) {
       _builtMotion = motion;
       _builtLocale = locale;
       _builtShapes = shapes;
       _builtDivider = divider;
       _builtDividerColor = dividerColor;
+      _builtFenceKey = fenceKey;
       _forgetBuiltRows();
     }
 
@@ -961,7 +1003,7 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
     // pages if it must) on the next build, then landed on.
     ref.listen(chatRevealProvider, (_, reveal) {
       if (reveal == null || reveal.sessionId != widget.sessionId) return;
-      if (reveal.promptSeq == null) return jumpToBottom();
+      if (reveal.promptSeq == null && reveal.messageId == null) return jumpToBottom();
       if (reveal.toTurn && reveal.host == ref.read(activeHostProvider)) {
         setState(() => _openingVersion = reveal);
         _afterFrame(() => ref.read(chatRevealProvider.notifier).consumeVersion(reveal));
@@ -1128,7 +1170,7 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
   /// 间距先按它算,交接时不跳)、斜杠指令、非错误提示。
   /// 它们自带上下 4 的留白,彼此之间不再加间距(图形块之间正好 8)。
   static bool _isProcess(ChatRow? row) => switch (row) {
-    ToolCallRow() || ToolGroupRow() || CommandNoticeRow() => true,
+    ToolCallRow() || ToolGroupRow() || PeerTalkRow() || CommandNoticeRow() => true,
     AssistantRow(:final item) => item.text.trimLeft().isEmpty && (item.reasoning.trim().isNotEmpty || item.streaming),
     NoticeRowData(:final item) => item.kind != 'error',
     _ => false,
@@ -1267,6 +1309,7 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
         : null;
     final stamp = replyStampOf(item);
     final message = AssistantMessage(
+      key: _builtFenceKey.isEmpty ? null : ValueKey('dsh-reply|${item.id}|$_builtFenceKey'),
       item: item,
       showActions: showActions,
       onBranch: branchable ? () => _branch(item) : null,
@@ -1274,6 +1317,9 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
       onRegenerate: prompt == null ? null : () => _regenerate(item, prompt),
       regenerating: _regeneratingId == item.id,
       onQuote: widget.onQuote == null ? null : _quote,
+      onSecondLook: prompt == null || _hers || ref.read(secondLookProvider('dsh')).isEmpty
+          ? null
+          : () => _secondLook(chat),
       footnote: footnote == null ? null : _footnote(footnote),
       onTap: stamp == null ? null : () => _toggleStamp(item.key),
       stamp: stamp == null ? null : MessageStampLine(id: item.key, open: _stamp, label: stamp),
@@ -1282,37 +1328,51 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
     // State; only replies that carry one pay for working out whether it can
     // still be answered.
     final s = ref.read(chatProvider(widget.sessionId));
-    return DshUiScope(
+    return NativeMessageScope(
       sessionId: widget.sessionId,
       messageId: item.id,
-      state: !item.text.contains('dsh-ui') && !item.text.contains('dsh-app') && !item.text.contains('{')
-          ? DshUiState.expired
-          : dshUiStateFor(
-              items: s.items,
-              messageId: item.id,
-              running: s.running,
-              pending: [for (final p in s.pending) p.text],
-            ),
-      onReply: chat.send,
-      onAskResend: chat.send,
-      child: showActions && _hasVersions && item.seq != null
-          ? Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                message,
-                _VersionNavigation(sessionId: widget.sessionId, seq: item.seq!, afterReply: true),
-              ],
-            )
-          : message,
+      backend: 'dsh',
+      child: DshUiScope(
+        sessionId: widget.sessionId,
+        messageId: item.id,
+        state: !item.text.contains('dsh-ui') && !item.text.contains('dsh-app') && !item.text.contains('{')
+            ? DshUiState.expired
+            : dshUiStateFor(
+                items: s.items,
+                messageId: item.id,
+                running: s.running,
+                pending: [for (final p in s.pending) p.text],
+              ),
+        onReply: chat.send,
+        onAskResend: chat.send,
+        child: showActions && _hasVersions && item.seq != null
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  message,
+                  _VersionNavigation(sessionId: widget.sessionId, seq: item.seq!, afterReply: true),
+                ],
+              )
+            : message,
+      ),
     );
   }
 
+  Future<void> _secondLook(ChatController chat) async {
+    final ask = await showSecondLookSheet(context, self: 'dsh');
+    if (ask != null) await chat.send(ask);
+  }
+
   Widget _footnote(TurnTrace trace) => Consumer(
-    builder: (context, ref, _) => TurnFootnote(
-      trace: trace,
-      notes: ref.watch(nativeTurnNoteProvider((widget.sessionId, trace.turn))),
-      onTap: () => showTrajectorySheet(context, sessionId: widget.sessionId, turn: trace.turn),
-    ),
+    builder: (context, ref, _) {
+      if (ref.watch(uiHiddenProvider(UiHideItem.turnFooter))) return const SizedBox.shrink();
+      return TurnFootnote(
+        trace: trace,
+        showTokens: !ref.watch(uiHiddenProvider(UiHideItem.tokenCount)),
+        notes: ref.watch(nativeTurnNoteProvider((widget.sessionId, trace.turn))),
+        onTap: () => showTrajectorySheet(context, sessionId: widget.sessionId, turn: trace.turn),
+      );
+    },
   );
 
   Future<void> _branch(AssistantChatItem item) async {
@@ -1532,7 +1592,7 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
     final (seq, messageKey, directTurn) = switch (row) {
       AssistantRow(:final item) => (item.seq, item.rowKey, null),
       ToolCallRow(:final item) => (item.seq, null, null),
-      ToolGroupRow(:final tools) => (tools.first.seq, null, null),
+      ToolGroupRow(:final tools) || PeerTalkRow(:final tools) => (tools.first.seq, null, null),
       TurnProcessRow(:final trace) => (null, null, trace.turn),
       _ => (null, null, null),
     };
@@ -1570,7 +1630,18 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
   }
 
   Widget _userBubble(String key, UserChatItem item) {
+    final peer = parsePeerDelivery(item.requestId, item.text);
+    if (peer != null) {
+      return PeerMessages(
+        delivery: peer,
+        items: _builtState?.items ?? const [],
+        attachments: item.images.isEmpty
+            ? null
+            : SentAttachments.echoed(sessionId: widget.sessionId, images: item.images, files: const []),
+      );
+    }
     final bubble = UserBubble(
+      item: item,
       text: withoutAppNotes(item.text),
       attachments: item.images.isEmpty && item.files.isEmpty
           ? null
@@ -1588,6 +1659,66 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
         _VersionNavigation(sessionId: widget.sessionId, seq: item.seq),
       ],
     );
+  }
+
+  /// 缺 DeepSeek 自己的 Key,而登录的 DeepSeek 账号有这个模型:对话的渠道是
+  /// 建时定的,登录不改已有对话,所以它多半还在 API Key 渠道上。给「改用
+  /// DeepSeek 账号」,切过去就把这一轮再发一次。模型和目录在行里盯着:
+  /// 缓存的行不随它们重建。
+  Widget _notice(NoticeChatItem notice) {
+    final action = _noticeAction(notice);
+    if (!deepSeekKeyMissing(notice)) return NoticeRow(item: notice, action: action);
+    final chat = chatProvider(widget.sessionId);
+    return Consumer(
+      builder: (context, rowRef, _) {
+        final model = rowRef.watch(chat.select((s) => s.model));
+        if (model?.provider == deepSeekAccountRoute) {
+          return NoticeRow(
+            item: notice,
+            action: action == null
+                ? null
+                : (
+                    label: action.label,
+                    onPressed: () {
+                      _accountSwitch = null;
+                      action.onPressed();
+                    },
+                  ),
+            onAccount: true,
+          );
+        }
+        final target = model?.provider == 'deepseek-official'
+            ? accountRouteFor(rowRef.watch(modelCatalogProvider).value, model!)
+            : null;
+        return NoticeRow(
+          item: notice,
+          action: action,
+          useAccount: target == null ? null : () => _useAccount(notice, target),
+        );
+      },
+    );
+  }
+
+  Future<void> _useAccount(NoticeChatItem notice, ModelSelection target) async {
+    if (_accountSwitch != null) return;
+    final sessionId = widget.sessionId;
+    final chat = chatProvider(sessionId);
+    final attempt = Object();
+    _accountSwitch = attempt;
+    try {
+      if (!await ref.read(chat.notifier).setModel(target) ||
+          !mounted ||
+          widget.sessionId != sessionId ||
+          !identical(_accountSwitch, attempt)) {
+        return;
+      }
+      // Asked afresh: the row offers 重试 as soon as the model flips, and
+      // a press there may have sent the turn already.
+      final now = ref.read(chat).items.whereType<NoticeChatItem>().where((n) => n.seq == notice.seq).firstOrNull;
+      if (now != null) _noticeAction(now)?.onPressed();
+    } finally {
+      if (identical(_accountSwitch, attempt)) _accountSwitch = null;
+    }
   }
 
   Widget _rowContent(ChatRow row) {
@@ -1622,14 +1753,15 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
         autoAnswered: _autoAnswered,
         onOpenSubagent: _openSubagent,
       ),
+      final PeerTalkRow row => PeerTalk(row: row, self: AgentMark.dshId),
       final TurnProcessRow row => TurnProcess(
         row: row,
         settle: _settling.remove(row.key),
         buildRow: _rowWidget,
         gapBefore: (r, prev) => _gapBefore(r, prev, _builtShapes),
       ),
-      NoticeRowData(:final item) => NoticeRow(item: item, action: _noticeAction(item)),
-      ChangeCardRow(:final files) => ChangeCard(files: files),
+      NoticeRowData(:final item) => _notice(item),
+      ChangeCardRow(:final files) => ChangeCard(files: files, sessionId: widget.sessionId, backend: 'dsh'),
       ArtifactCardRow(:final group) => ArtifactCard(sessionId: widget.sessionId, group: group),
       CommandNoticeRow(:final notice) => CommandRow(notice: notice),
       ApprovalRow(:final request) => ApprovalCard(request: request, onRespond: _respond, onAllowAll: _allowAll),

@@ -19,6 +19,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../desktop/platform.dart';
 import '../../../feel/feel.dart';
 import '../../../l10n/l10n.dart';
 import '../../../plugins/native/native_model.dart';
@@ -100,9 +101,9 @@ typedef ContextUse = ({double? fraction, int? used, int? window});
 /// The ＋ panel. [files] false (DSH Remote stages no files) leaves 文件 out;
 /// [generate] adds 生成; [call] adds 语音通话; [sessionId] adds 本对话 (a new
 /// chat has no conversation to set yet), and [contextUse] how full its context
-/// is. [dsh] false (an external agent's
-/// chat) leaves out what only DSH's conversations use: the plugins' tools and
-/// how phone control and system actions confirm.
+/// is. [dsh] false (an external agent's chat) leaves out DSH-only phone control
+/// and system actions while still surfacing plugin `composer.tools` matching
+/// [backend] when a host bridge is available.
 Future<PlusChoice?> showPlusPanel(
   BuildContext context, {
   bool files = true,
@@ -111,6 +112,7 @@ Future<PlusChoice?> showPlusPanel(
   String? sessionId,
   ContextUse contextUse = (fraction: null, used: null, window: null),
   bool dsh = true,
+  String backend = 'dsh',
 }) {
   return showAppSheet<PlusChoice>(
     context,
@@ -126,6 +128,7 @@ Future<PlusChoice?> showPlusPanel(
             sessionId: sessionId,
             contextUse: contextUse,
             dsh: dsh,
+            backend: backend,
           ),
         ),
       ),
@@ -155,6 +158,7 @@ class _PlusRoot extends ConsumerWidget {
     required this.sessionId,
     required this.contextUse,
     this.dsh = true,
+    this.backend = 'dsh',
   });
 
   final bool files;
@@ -163,6 +167,7 @@ class _PlusRoot extends ConsumerWidget {
   final String? sessionId;
   final ContextUse contextUse;
   final bool dsh;
+  final String backend;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -171,7 +176,7 @@ class _PlusRoot extends ConsumerWidget {
     final phoneOn = dsh && ref.watch(phoneProvider.select((s) => s.status.enabled));
     final tiles = [
       (AttachChoice(AttachSource.gallery), AppIcons.gallery, l10n.chatGallery, 0),
-      (AttachChoice(AttachSource.camera), AppIcons.camera, l10n.chatTakePhoto, 2),
+      if (!isDesktop) (AttachChoice(AttachSource.camera), AppIcons.camera, l10n.chatTakePhoto, 2),
       if (files) (AttachChoice(AttachSource.files), AppIcons.files, l10n.chatFile, 4),
       if (generate) (const GenerateChoice(), AppIcons.generateMedia, l10n.mediaGenerateTile, 6),
       if (call) (const CallChoice(), AppIcons.call, l10n.speechCallTile, 1),
@@ -192,7 +197,7 @@ class _PlusRoot extends ConsumerWidget {
             ],
           ),
         ),
-        if (dsh) const _PluginTools(),
+        _PluginTools(dsh: dsh, backend: backend),
         if (sessionId != null || contextUse.fraction != null) ...[
           const SizedBox(height: 16),
           _ThisChatCard(sessionId: sessionId, contextUse: contextUse),
@@ -212,13 +217,18 @@ class _PlusRoot extends ConsumerWidget {
 
 /// Plugins' tools on the attachment tiles' grid, four to a row; nothing without any.
 class _PluginTools extends ConsumerWidget {
-  const _PluginTools();
+  const _PluginTools({required this.dsh, required this.backend});
+
+  final bool dsh;
+  final String backend;
 
   static const _perRow = 4;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final tools = ref.watch(nativeComposerToolsProvider);
+    // Pure agent-host without a host bridge degrades silently without cold-booting DSH.
+    if (!dsh && ref.watch(nativeBridgeProvider) == null) return const SizedBox.shrink();
+    final tools = ref.watch(nativeComposerToolsForBackendProvider(backend));
     if (tools.isEmpty) return const SizedBox.shrink();
     return Padding(
       key: const ValueKey('plus-plugin-tools'),
