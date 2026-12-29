@@ -5,6 +5,8 @@ dsh-Go：Flutter UI + Dart 客户端 + 补丁 DSH 引擎；Android(PRoot/Kotlin)
 
 ## Agent 开工流
 
+**仅在本机 Termux / PRoot 构建 Android APK 或运行时时**：先读 [构建说明](tooling/termux/README.md)，严格使用 `/storage/emulated/0` 完整路径，不得替换为 `/sdcard` 或 `/mnt/sdcard`。
+
 1. **查图再读码**：看 `docs/architecture.md` §3 垂线表直达 UI/State/Client/Bridge/原生入口，只读目标源码与测试；**源码与测试为真源**，不翻旧稿。
 2. **定 Non-goals**：最小改动；不重构无关代码、不手改生成物、不加无触发条件防御。
 3. **联动验真**：跑垂线验证；改目录、通道、协议或生成链同步 `docs/architecture.md`，跑 `python3 tooling/check_docs_hygiene.py`。

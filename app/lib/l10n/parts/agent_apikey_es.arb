@@ -18,7 +18,7 @@
   "agentApiKeyCustom": "Personalizado",
   "agentApiKeyCustomClaudeHint": "Endpoint compatible con la API de Anthropic",
   "agentApiKeyCustomCodexHint": "Endpoint compatible con la API Responses de OpenAI",
-  "agentApiKeyUrlInvalid": "Usa una dirección https:// sin credenciales, parámetros de consulta ni clave",
+  "agentApiKeyUrlInvalid": "Usa http:// o https:// sin credenciales, parámetros de consulta, fragmentos ni claves. En modo gateway, HTTP solo se admite en localhost y en la red local.",
   "agentApiKeyMissing": "Introduce la clave API",
   "agentApiKeyInvalid": "La clave no puede contener espacios ni caracteres no ASCII",
   "agentApiKeyStaysOnHost": "Se guarda solo en el host y no se vuelve a mostrar",

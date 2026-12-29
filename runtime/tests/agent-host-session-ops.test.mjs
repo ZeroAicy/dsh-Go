@@ -45,7 +45,7 @@ function fullCapabilities(calls) {
   };
 }
 
-function fixture(t, Hub, commands, run) {
+function fixture(t, Hub, commands, run, codex = {}) {
   const root = mkdtempSync(join(tmpdir(), 'agent-session-ops-'));
   const calls = [];
   const backend = (id, capabilities) => ({ id, descriptor: { label: id }, detect: async () => ({ installed: true }), async open(target) {
@@ -57,7 +57,7 @@ function fixture(t, Hub, commands, run) {
   const hub = new Hub({ dataRoot: root, maxLive: 8, load: async () => ({
     claudeBackend: backend('claude', fullCapabilities(calls)),
     // Codex reloads every MCP server at once and cannot turn one off.
-    codexBackend: backend('codex', { mcp: { status: async () => [], reconnect: async () => {} } }),
+    codexBackend: { ...backend('codex', { mcp: { status: async () => [], reconnect: async () => {} } }), ...codex },
     ACP_PRESETS: [],
   }) });
   const ops = commands(hub);
@@ -71,6 +71,68 @@ function fixture(t, Hub, commands, run) {
 }
 
 for (const [name, Hub, commands, run] of [['host', HostHub, hostCommands, hostRun], ['bridge', BridgeHub, bridgeCommands, bridgeRun]]) {
+  test(name + ': invalid configuration is not a missing Codex thread', async context => {
+    const codex = { async open(target) {
+      const message = target.sessionId === 'missing' ? 'no rollout found for thread id missing' : 'provider is no longer configured';
+      throw new Error('wrapped', { cause: Object.assign(new Error(message), { code: -32600 }) });
+    } };
+    const { call } = fixture(context, Hub, commands, run, codex);
+    const open = sessionId => call({ op: 'open', backend: 'codex', target: { kind: 'resume', sessionId } });
+    failed(await open('missing'), 'not-found');
+    const error = await open('old');
+    failed(error, 'codex-resume-failed');
+    assert.equal(error.error.message, 'provider is no longer configured');
+  });
+
+  test(name + ': saved Codex threads are renamed and explicitly deleted, never archived', async context => {
+    const calls = [];
+    const catalog = {
+      async rename(...args) { calls.push(['rename', ...args]); },
+      async delete() { calls.push(['archive']); },
+      async deletePermanently(id) { calls.push(['delete', id]); },
+    };
+    const { call, open, hub } = fixture(context, Hub, commands, run, { catalog });
+    const manage = options => call({ op: 'session-manage', backend: 'codex', sessionId: 's1', ...options });
+    failed(await manage({ action: 'rename', title: ' ' }), 'bad-request');
+    failed(await manage({ action: 'delete' }), 'bad-request');
+    failed(await manage({ action: 'delete', confirmed: true, backend: 'claude' }), 'unsupported');
+    ok(await manage({ action: 'rename', title: ' Title ' }));
+    await open('codex');
+    assert.deepEqual(ok(await manage({ action: 'delete', confirmed: true })), { sessionId: 's1', action: 'delete' });
+    assert.deepEqual(calls, [['rename', 's1', 'Title'], ['delete', 's1']]);
+    assert.equal(hub.liveSessions().length, 0);
+  });
+
+  test(name + ': busy, unsupported and refused deletes never acknowledge success', async context => {
+    const request = { op: 'session-manage', backend: 'codex', sessionId: 's1', action: 'delete', confirmed: true };
+    const catalog = { delete: async () => assert.fail('archive is not deletion') };
+    const fixtureHost = fixture(context, Hub, commands, run, { catalog, async open() {
+      return { ref: { backendId: 'codex', sessionId: 's1' }, status: 'running', capabilities: {},
+        history: async () => [], subscribe: () => () => {}, dispose: async () => {} };
+    } });
+    failed(await fixtureHost.call(request), 'unsupported');
+    catalog.deletePermanently = async () => { throw new Error('refused'); };
+    failed(await fixtureHost.call(request), 'session-delete-failed');
+    await fixtureHost.open('codex');
+    failed(await fixtureHost.call(request), 'session-busy');
+    assert.equal(fixtureHost.hub.liveSessions().length, 1);
+  });
+
+  test(name + ': even an idle Codex session cannot be deleted with unsent input', async context => {
+    const { open, call } = fixture(context, Hub, commands, run, {
+      catalog: { deletePermanently: async () => assert.fail('unsent input') },
+      async open() {
+        return {
+          ref: { backendId: 'codex', sessionId: 's1' }, status: 'idle', capabilities: {},
+          history: async () => [{ type: 'pending.changed', items: [{ id: 'waiting', placement: 'followup' }] }],
+          subscribe: () => () => {}, dispose: async () => {},
+        };
+      },
+    });
+    await open('codex');
+    failed(await call({ op: 'session-manage', backend: 'codex', sessionId: 's1', action: 'delete', confirmed: true }), 'session-busy');
+  });
+
   test(`${name}: capabilities flag each op where it works and only there`, async t => {
     const f = fixture(t, Hub, commands, run);
     const flags = ['goals', 'subagents', 'subagentHistory', 'mcpReconnect', 'mcpToggle', 'rename', 'fork', 'rewind'];

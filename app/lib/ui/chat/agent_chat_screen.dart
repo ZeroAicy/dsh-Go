@@ -63,7 +63,7 @@ import '../session/agent_conversation_panel.dart' show AgentConversationPanel, o
 import '../terminal/terminal_open.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
-import '../share/share_entry.dart' show AgentShareScope;
+import '../share/share_entry.dart' show AgentShareScope, exportAgentConversation;
 import 'agent/agent_commands.dart';
 import 'agent/agent_docks.dart';
 import 'agent/agent_empty_state.dart';
@@ -436,6 +436,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
       final parsed = parseSlashInput(typed);
       if (parsed != null) {
         final exact = resolveSlashCommand(commands, parsed.token);
+        // Closing the keyboard hides the palette. A standalone /export must
+        // still stay on the device, even when answering a pending question.
+        if (exact case SlashCommand(name: 'export', kind: SlashCommandKind.app) when !parsed.hasArgs) {
+          return _pick(exact);
+        }
         if (exact != null && exact.kind == SlashCommandKind.plugin && exact.nativeCommand != null) {
           if (!parsed.hasArgs && exact.takesInput) {
             return _pick(exact);
@@ -581,7 +586,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
       setState(() => _sendToolbar = intent);
       return;
     }
-    final mode = await showSendModeSheet(context, modes: _sendModes(view), onDictate: _dictateMore);
+    final mode = await showSendModeSheet(
+      context,
+      modes: _sendModes(view),
+      primaryMode: view.backendId == 'codex' ? _busyMode(view) : null,
+      onDictate: _dictateMore,
+    );
     if (mode != null && _matches(intent)) await _send(mode);
   }
 
@@ -801,7 +811,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
     return [
       ...base,
       for (final c in plugins)
-        if (agentSlashAction(c.name) == null && seen.add(c.name.toLowerCase()))
+        if (agentSlashAction(c.name, backendId: view.backendId) == null && seen.add(c.name.toLowerCase()))
           SlashCommand(
             name: c.name,
             label: c.label,
@@ -841,7 +851,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
     final view = ref.read(agentChatProvider);
     final backend = view.backendId;
     void push(Route<void> route) => unawaited(Navigator.of(context).push(route));
-    switch (agentSlashAction(name)) {
+    switch (agentSlashAction(name, backendId: backend)) {
       case AgentSlashAction.login when _signsInInSession(view):
         unawaited(_controller.send('/login'));
       case AgentSlashAction.login:
@@ -858,6 +868,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
         unawaited(editAgentGoal(context, ref));
       case AgentSlashAction.compact:
         unawaited(_controller.compact());
+      case AgentSlashAction.exportChat:
+        unawaited(exportAgentConversation(context, view, _label(backend)));
       case AgentSlashAction.init:
         unawaited(_controller.init());
       case AgentSlashAction.details:
@@ -1088,6 +1100,23 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
     final quote = ref.watch(composerQuoteProvider.select((quotes) => quotes[_draftKey]));
     // Mirrors _send: pictures and a quote stay a message while a question waits.
     final answerInComposer = _composerQuestion(view) != null && _drafts.isEmpty && quote == null;
+    final busyMode = _busyMode(view);
+    final codex = view.backendId == 'codex';
+    final draft = _input.text.trim();
+    final showSendMode =
+        codex &&
+        connected &&
+        view.running &&
+        (_drafts.isNotEmpty || (draft.isNotEmpty && (quote != null || !draft.startsWith('/'))));
+    final modeLabel = switch (question) {
+      _ when answerInComposer => l10n.chatAnswerMode,
+      _? => view.queuesWhileRunning ? l10n.chatMessageMode : null,
+      null when showSendMode && busyMode == SendMode.steer => '${l10n.chatSteer} · ${l10n.chatSteerHint}',
+      null when showSendMode => '${l10n.chatQueue} · ${l10n.chatQueueHint}',
+      null => null,
+    };
+    final pending = view.pending;
+    final inQueue = codex && pending != null && view.transcript.queued.any((item) => item.id == pending.requestId);
     final toolbarOpen = _sendToolbar != null && connected && view.running && AppMotion.dynamicToolbar(context);
     // Permission mode stays accessible above the composer (or beside the run strip)
     // even in default/auto mode so users can always inspect or switch it.
@@ -1138,7 +1167,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
                             transcript: view.transcript,
                             approvals: view.approvals,
                             questions: view.questions,
-                            pending: view.pending,
+                            pending: inQueue ? null : pending,
                             sessionId: extSessionId,
                             backend: view.backendId,
                             onRespond: controller.respond,
@@ -1309,7 +1338,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
                   decoratePanel: false,
                   deferEscapeToFocus: _focus,
                   onDismiss: _dismissSendToolbar,
-                  panel: SendModeToolbar(onPick: _pickSendToolbarMode, modes: _sendModes(view), onDictate: _dictateMore),
+                  panel: SendModeToolbar(
+                    onPick: _pickSendToolbarMode,
+                    modes: _sendModes(view),
+                    primaryMode: codex ? busyMode : SendMode.steer,
+                    onDictate: _dictateMore,
+                  ),
                   bar: Composer(
                     key: ValueKey(_draftKey),
                     fullscreen: _fullscreenDraft,
@@ -1327,13 +1361,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
                     // The tool row and the strip already say an approval waits:
                     // the hint stays the plain one.
                     waiting: approval != null || question != null,
-                    modeLabel: question == null
-                        ? null
-                        : answerInComposer
-                        ? l10n.chatAnswerMode
-                        : view.queuesWhileRunning
-                        ? l10n.chatMessageMode
-                        : null,
+                    modeLabel: modeLabel,
                     waitHint: approval != null
                         ? null
                         : answerInComposer
@@ -1341,7 +1369,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
                         : question != null
                         ? l10n.commonWaitingAnswer
                         : null,
-                    runningHint: switch (_busyMode(view)) {
+                    runningHint: switch (busyMode) {
                       SendMode.steer => null,
                       SendMode.interrupt => l10n.agentRunningHintInterrupt,
                       _ when view.queuesWhileRunning => l10n.agentRunningHintQueue,
@@ -1400,10 +1428,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
 
     // 「分享」 in here shares this conversation, not the DSH chat behind it.
     return AgentShareScope(
-      title: view.title?.isNotEmpty == true ? view.title! : label,
-      items: view.items,
-      turns: view.turns,
-      model: view.model,
+      view: view,
+      label: label,
       child: _toTop == null ? droppable : PrimaryScrollController(controller: _toTop, child: droppable),
     );
   }

@@ -1,4 +1,5 @@
 {
+  "agentHistoryHostOutdated": "The host session-management interface is outdated. On Android, rebuild the runtime before building and installing the APK, then restart the engine. On a computer, update and restart the host program.",
   "agentBackendGroup": "Agent engine",
   "agentBackendDsh": "DSH",
   "agentBackendDshSubtitle": "Built into DSH Go",
@@ -193,7 +194,11 @@
   "modelChannelRemove": "Delete channel",
   "modelChannelRemoveBody": "It is taken back from every agent using it; they return to their account sign-in.",
   "agentSettingsChannels": "Model channels",
-  "agentOpenGone": "The host no longer has this session; start a new chat",
+  "agentOpenGone": "Session not found. Check the host and its history directory.",
+  "agentCodexProviderMissing": "The original model provider is unavailable. Check your Codex channel or update the host and retry.",
+  "agentHistoryBusy": "Session in use. Wait for the task to finish or close the other process and retry.",
+  "agentHistoryUnsupported": "This host or Codex version does not support this action. Update and retry.",
+  "agentHistoryDeleteBody": "Permanently delete this Codex session and its history from the host? This cannot be undone. Workspace files will not be deleted.",
   "agentSessionEnded": "This session has stopped on the host; your next message picks it up again",
   "agentOpeningSession": "Opening the session",
   "agentAsleep": "Asleep",

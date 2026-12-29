@@ -3436,7 +3436,7 @@ abstract class L10n {
   /// No description provided for @agentApiKeyUrlInvalid.
   ///
   /// In zh, this message translates to:
-  /// **'地址要以 https:// 开头，不能带账号、查询参数或 Key'**
+  /// **'地址须以 http:// 或 https:// 开头，不能包含账号、查询参数、片段或 Key。网关模式仅允许本机和局域网使用 HTTP。'**
   String get agentApiKeyUrlInvalid;
 
   /// No description provided for @agentApiKeyMissing.
@@ -3486,6 +3486,12 @@ abstract class L10n {
   /// In zh, this message translates to:
   /// **'没能保存：{reason}'**
   String agentApiKeySaveFailed(String reason);
+
+  /// No description provided for @agentHistoryHostOutdated.
+  ///
+  /// In zh, this message translates to:
+  /// **'主机会话管理接口尚未更新。手机端请先重建运行时，再构建并安装 APK，然后重启引擎；电脑端请更新并重启主机程序。'**
+  String get agentHistoryHostOutdated;
 
   /// No description provided for @agentBackendGroup.
   ///
@@ -4138,8 +4144,32 @@ abstract class L10n {
   /// No description provided for @agentOpenGone.
   ///
   /// In zh, this message translates to:
-  /// **'这个会话在主机上已经不在了，开个新对话吧'**
+  /// **'主机未找到这条会话，请检查当前主机和历史目录'**
   String get agentOpenGone;
+
+  /// No description provided for @agentCodexProviderMissing.
+  ///
+  /// In zh, this message translates to:
+  /// **'原会话的模型渠道不可用，请检查 Codex 渠道或更新主机后重试'**
+  String get agentCodexProviderMissing;
+
+  /// No description provided for @agentHistoryBusy.
+  ///
+  /// In zh, this message translates to:
+  /// **'会话正被使用，请等任务结束或关闭占用它的进程后重试'**
+  String get agentHistoryBusy;
+
+  /// No description provided for @agentHistoryUnsupported.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前主机或 Codex 版本不支持此操作，请更新后重试'**
+  String get agentHistoryUnsupported;
+
+  /// No description provided for @agentHistoryDeleteBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'将从主机永久删除这条 Codex 会话及其历史记录。此操作无法撤销，不会删除工作区文件。'**
+  String get agentHistoryDeleteBody;
 
   /// No description provided for @agentSessionEnded.
   ///
@@ -6492,6 +6522,60 @@ abstract class L10n {
   /// In zh, this message translates to:
   /// **'{count, plural, other{已保存 {count} 个 Key}}'**
   String agentSettingsKeysSaved(int count);
+
+  /// No description provided for @agentCodexAutoCompact.
+  ///
+  /// In zh, this message translates to:
+  /// **'按回复次数自动压缩'**
+  String get agentCodexAutoCompact;
+
+  /// No description provided for @agentCodexForceStop.
+  ///
+  /// In zh, this message translates to:
+  /// **'达到停止阈值时强制停止'**
+  String get agentCodexForceStop;
+
+  /// No description provided for @agentCodexTokenLimit.
+  ///
+  /// In zh, this message translates to:
+  /// **'原生压缩阈值（Token）'**
+  String get agentCodexTokenLimit;
+
+  /// No description provided for @agentCodexCompactAt.
+  ///
+  /// In zh, this message translates to:
+  /// **'压缩阈值（回复数）'**
+  String get agentCodexCompactAt;
+
+  /// No description provided for @agentCodexStopAt.
+  ///
+  /// In zh, this message translates to:
+  /// **'强制停止阈值（回复数）'**
+  String get agentCodexStopAt;
+
+  /// No description provided for @agentCodexReplies.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前会话回复数'**
+  String get agentCodexReplies;
+
+  /// No description provided for @agentCodexThresholdError.
+  ///
+  /// In zh, this message translates to:
+  /// **'请输入正整数，停止值必须大于压缩值。'**
+  String get agentCodexThresholdError;
+
+  /// No description provided for @agentCodexAutoResume.
+  ///
+  /// In zh, this message translates to:
+  /// **'达到回复数后压缩并续跑'**
+  String get agentCodexAutoResume;
+
+  /// No description provided for @agentCodexCompactionHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'回复数包含子代理。默认等回合结束再压缩。开启续跑后，达到压缩阈值会中断当前回合，压缩成功后自动发送“继续”开启新回合。单独强制停止需手动继续。原生 Token 压缩独立生效，留空沿用 Codex 配置，新建或重开会话后生效。'**
+  String get agentCodexCompactionHint;
 
   /// No description provided for @agentSettingsDefaults.
   ///

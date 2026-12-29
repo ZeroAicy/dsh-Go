@@ -1,4 +1,5 @@
 {
+  "agentHistoryHostOutdated": "호스트의 세션 관리 기능이 업데이트되지 않았어요. Android에서는 런타임을 먼저 다시 빌드한 다음 APK를 빌드·설치하고 엔진을 재시작하세요. 컴퓨터에서는 호스트 프로그램을 업데이트하고 재시작하세요.",
   "agentBackendGroup": "에이전트 엔진",
   "agentBackendDsh": "DSH",
   "agentBackendDshSubtitle": "DSH Go 기본 내장",
@@ -107,7 +108,11 @@
   "modelChannelRemove": "채널 삭제",
   "modelChannelRemoveBody": "이 채널을 사용 중인 모든 에이전트에서도 해제되며, 각 에이전트는 계정 로그인으로 돌아가요.",
   "agentSettingsChannels": "모델 채널",
-  "agentOpenGone": "이 세션이 호스트에 더 이상 없어요. 새 채팅을 시작해 주세요",
+  "agentOpenGone": "세션을 찾을 수 없어요. 호스트와 기록 폴더를 확인해 주세요.",
+  "agentCodexProviderMissing": "기존 모델 제공업체를 사용할 수 없어요. Codex 채널을 확인하거나 호스트를 업데이트한 후 다시 시도하세요.",
+  "agentHistoryBusy": "사용 중인 세션이에요. 작업이 끝날 때까지 기다리거나 다른 프로세스를 닫은 후 다시 시도하세요.",
+  "agentHistoryUnsupported": "현재 호스트 또는 Codex 버전에서 지원하지 않는 작업이에요. 업데이트 후 다시 시도하세요.",
+  "agentHistoryDeleteBody": "호스트에서 이 Codex 세션과 기록을 영구 삭제할까요? 되돌릴 수 없어요. 작업 공간 파일은 삭제되지 않아요.",
   "agentSessionEnded": "이 세션이 호스트에서 중지됐어요. 메시지를 보내면 이어서 계속할 수 있어요",
   "agentOpeningSession": "세션을 여는 중",
   "agentAsleep": "절전 중",

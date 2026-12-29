@@ -181,6 +181,8 @@ class _AgentUsageBodyState extends ConsumerState<AgentUsageBody> {
               categories: _usage?.categories ?? const [],
               detail: _usage,
             ),
+            if (view.codexReplies case final count?)
+              InfoRow(label: l10n.agentCodexReplies, value: '$count'),
             if (view.capabilities.compact)
               SettingsTile(
                 icon: AppIcons.compact,

@@ -269,6 +269,7 @@ class AgentLiveSession {
     this.title,
     this.turn,
     this.cost,
+    this.codexReplies,
     this.startedAt,
     this.lastActive,
     this.clients,
@@ -286,6 +287,7 @@ class AgentLiveSession {
       title: asString(map['title']),
       turn: _turnOf(map),
       cost: AgentSessionCost.fromJson(map['cost']),
+      codexReplies: asInt(map['codexReplies']),
       startedAt: _positiveEpochMs(map['startedAt']),
       lastActive: _positiveEpochMs(map['lastActive']),
       clients: asInt(map['clients']),
@@ -303,6 +305,9 @@ class AgentLiveSession {
 
   /// Null when the Host has no report, including older Hosts that omit it.
   final AgentSessionCost? cost;
+
+  /// Model replies since Codex last replaced its context, when reported by the Host.
+  final int? codexReplies;
 
   /// `<backendId>/<sessionId>`: the handle the channel addresses it by.
   final String key;
@@ -352,10 +357,44 @@ class AgentBackendsSnapshot {
   };
 }
 
-/// How long the Host keeps an idle session nobody watches before ending it
-/// (0: at once), and how many may be live together.
+/// One atomic setting for all Codex conversations on the Host.
+typedef CodexCompactionSettings = ({bool enabled, int compactAt, int stopAt, bool forceStop, bool autoResume, int? tokenLimit});
+
+// The Node Host accepts safe integers, with no provider-specific reply cap.
+bool validCodexThresholds(int compactAt, int stopAt, [int? tokenLimit]) =>
+    compactAt > 0 &&
+    compactAt < stopAt &&
+    stopAt <= 9007199254740991 &&
+    (tokenLimit == null || (tokenLimit > 0 && tokenLimit <= 9007199254740991));
+
+CodexCompactionSettings? _codexCompaction(Object? json) {
+  final map = asMapOrEmpty(json);
+  final enabled = asBool(map['enabled']);
+  final compactAt = asInt(map['compactAt']);
+  final stopAt = asInt(map['stopAt']);
+  final forceStop = asBool(map['forceStop']);
+  final autoResume = asBool(map['autoResume']);
+  final tokenLimit = asInt(map['tokenLimit']);
+  if (enabled == null ||
+      compactAt == null ||
+      stopAt == null ||
+      forceStop == null || autoResume == null ||
+      (map['tokenLimit'] != null && tokenLimit == null) ||
+      !validCodexThresholds(compactAt, stopAt, tokenLimit)) {
+    return null;
+  }
+  return (enabled: enabled, compactAt: compactAt, stopAt: stopAt, forceStop: forceStop, autoResume: autoResume, tokenLimit: tokenLimit);
+}
+
+/// Session limits and preferences saved on this Host.
 class AgentHostSettings {
-  const AgentHostSettings({required this.idleMinutes, required this.maxLive, this.phone = false, this.scanWsl});
+  const AgentHostSettings({
+    required this.idleMinutes,
+    required this.maxLive,
+    this.phone = false,
+    this.scanWsl,
+    this.codexCompaction,
+  });
 
   factory AgentHostSettings.fromJson(Object? json) {
     final map = asMapOrEmpty(json);
@@ -364,6 +403,7 @@ class AgentHostSettings {
       maxLive: asInt(map['maxLive']) ?? 2,
       phone: asBool(map['phone']) ?? false,
       scanWsl: asBool(map['scanWsl']),
+      codexCompaction: _codexCompaction(map['codexCompaction']),
     );
   }
 
@@ -377,6 +417,9 @@ class AgentHostSettings {
 
   /// Whether WSL CLI scanning is enabled on this Host; null on older Hosts.
   final bool? scanWsl;
+
+  /// Null when the Host has no configurable Codex compaction policy.
+  final CodexCompactionSettings? codexCompaction;
 }
 
 /// A saved session of one backend (the resume list).
@@ -756,13 +799,23 @@ sealed class AgentChannelPush {
 
 /// New events of an attached session.
 final class AgentEventsPush extends AgentChannelPush {
-  const AgentEventsPush(this.key, this.events, {this.turn, this.cost, this.reset = false});
+  const AgentEventsPush(this.key, this.events, {this.turn, this.cost, this.codexReplies, this.reset = false});
+
+  factory AgentEventsPush._frame(String key, JsonMap frame) => AgentEventsPush(
+    key,
+    asListOrEmpty(frame['events']).map(asMapOrEmpty).toList(growable: false),
+    turn: _turnOf(frame),
+    cost: AgentSessionCost.fromJson(frame['cost']),
+    codexReplies: asInt(frame['codexReplies']),
+  );
+
   final String key;
   final List<JsonMap> events;
 
   /// The turn running after these events (null: none).
   final AgentTurnTarget? turn;
   final AgentSessionCost? cost;
+  final int? codexReplies;
 
   /// [events] are the whole log again, not what came after the last ones.
   final bool reset;
@@ -867,6 +920,21 @@ class AgentChannel {
     return result == null ? null : AgentSessionPreview.fromJson(result);
   }
 
+  Future<void> renameSavedSession(String backend, String sessionId, String title) =>
+      _manageSession(backend, sessionId, 'rename', {'title': title});
+
+  Future<void> deleteSavedSession(String backend, String sessionId, {required bool confirmed}) =>
+      _manageSession(backend, sessionId, 'delete', {'confirmed': confirmed});
+
+  Future<void> _manageSession(String backend, String sessionId, String action, JsonMap params) async {
+    final reply = asMapOrEmpty(await request('session-manage', {
+      'backend': backend, 'sessionId': sessionId, 'action': action, ...params,
+    }));
+    if (reply['sessionId'] != sessionId || reply['action'] != action) {
+      throw const DshProtocolException('Missing or mismatched session management receipt');
+    }
+  }
+
   Future<AgentAttachment> attach(String key) => _attachment('attach', {'key': key});
 
   Future<void> detach(String key) async {
@@ -945,11 +1013,35 @@ class AgentChannel {
   Future<int> closeAll({String? backend}) async =>
       asInt(asMapOrEmpty(await request('close-all', {'backend': ?backend}))['closed']) ?? 0;
 
-  /// The Host's session limits and scan preferences; given a value, sets it first.
-  Future<AgentHostSettings> settings({int? idleMinutes, int? maxLive, bool? scanWsl}) async =>
-      AgentHostSettings.fromJson(
-        await request('settings', {'idleMinutes': ?idleMinutes, 'maxLive': ?maxLive, 'scanWsl': ?scanWsl}),
-      );
+  /// Reads the Host's settings after saving any supplied changes.
+  Future<AgentHostSettings> settings({
+    int? idleMinutes,
+    int? maxLive,
+    bool? scanWsl,
+    CodexCompactionSettings? codexCompaction,
+  }) async {
+    final result = AgentHostSettings.fromJson(
+      await request('settings', {
+        'idleMinutes': ?idleMinutes,
+        'maxLive': ?maxLive,
+        'scanWsl': ?scanWsl,
+        if (codexCompaction != null)
+          'codexCompaction': {
+            'enabled': codexCompaction.enabled,
+            'compactAt': codexCompaction.compactAt,
+            'stopAt': codexCompaction.stopAt,
+            'forceStop': codexCompaction.forceStop,
+            'autoResume': codexCompaction.autoResume,
+            'tokenLimit': codexCompaction.tokenLimit,
+          },
+      }),
+    );
+    // Older Hosts silently ignore unknown settings.
+    if (codexCompaction != null && result.codexCompaction != codexCompaction) {
+      throw const DshRemoteException('agent-backends/unsupported', 'Host did not confirm Codex compaction settings');
+    }
+    return result;
+  }
 
   /// Enables or disables WSL CLI discovery on this Host.
   Future<AgentHostSettings> setAgentHostScanWsl(bool enabled) => settings(scanWsl: enabled);
@@ -1302,14 +1394,7 @@ class AgentChannel {
     }
     switch (message['op']) {
       case 'events':
-        _pushes.add(
-          AgentEventsPush(
-            asString(message['key']) ?? '',
-            asListOrEmpty(message['events']).map(asMapOrEmpty).toList(growable: false),
-            turn: _turnOf(message),
-            cost: AgentSessionCost.fromJson(message['cost']),
-          ),
-        );
+        _pushes.add(AgentEventsPush._frame(asString(message['key']) ?? '', message));
       case 'closed':
         _pushes.add(AgentClosedPush(asString(message['key']) ?? '', asString(message['reason']) ?? 'closed'));
       case 'install-progress':

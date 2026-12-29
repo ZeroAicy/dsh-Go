@@ -9,6 +9,10 @@
 // The checkout needs its node_modules (esbuild, ws, yaml). The Claude Agent SDK
 // is not bundled: the backend imports it dynamically, and the agent host installs it
 // on the host when someone picks Claude Code.
+import { allowDirectHttp } from './direct-http.mjs';
+import { withCodexQueueEvents } from './codex-queue-events.mjs';
+import { withCodexSessions } from './codex-sessions.mjs';
+import { withCodexTokenLimit } from './codex-token-limit.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -56,7 +60,7 @@ const result = await esbuild.build({
     ].join('\n'),
   },
 });
-const bytes = Buffer.from(result.outputFiles[0].contents);
+const bytes = Buffer.from(withCodexSessions(withCodexQueueEvents(withCodexTokenLimit(allowDirectHttp(result.outputFiles[0].text)))));
 const manifest = {
   scope: 'dsh-TUI src/agent-backends.ts bundled with esbuild (ws, yaml inlined; the Claude Agent SDK stays a dynamic import resolved at run time)',
   source: 'https://github.com/ccch1mneyyy/dsh-TUI',

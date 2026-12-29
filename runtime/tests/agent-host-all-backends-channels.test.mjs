@@ -577,6 +577,8 @@ test('Claude 6-slot model mapping, custom headers, stale row/token cleanup, data
   assert.equal(rowA.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, '1');
   const tokenRefA = rowA.tokenRef;
 
+  await f.run({ op: 'channel-save', name: 'Direct HTTP', transport: 'direct',
+    endpoints: { anthropic: 'http://model.example.com' }, key: KEY_A });
   // 2. Switching to channel B removes A's stale row and orphan tokenRef from claude/channels.json.
   await f.run({
     op: 'channel-save',
@@ -584,7 +586,7 @@ test('Claude 6-slot model mapping, custom headers, stale row/token cleanup, data
     endpoints: { openai: 'http://192.168.1.50:11434/v1' },
     models: ['qwen3-coder'],
     transport: 'gateway',
-    fallbackIds: ['claude-slots'],
+    fallbackIds: ['claude-slots', 'direct-http'],
     key: KEY_B,
   });
   await f.run({ op: 'channel-use', channelId: 'lan-gateway', backend: 'claude', on: true });

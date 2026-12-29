@@ -166,6 +166,7 @@ class _SessionFeed {
       if (view.containsKey('instanceId')) 'instanceId': view['instanceId'],
       if (view.containsKey('activeTurn')) 'activeTurn': view['activeTurn'],
       if (view.containsKey('cost')) 'cost': view['cost'],
+      if (view.containsKey('codexReplies')) 'codexReplies': view['codexReplies'],
     };
     final at = _copy.head;
     _resetPending = false;
@@ -196,6 +197,7 @@ class _SessionFeed {
         _eventsAfter(from),
         turn: _turnOf(state),
         cost: AgentSessionCost.fromJson(state['cost']),
+        codexReplies: asInt(state['codexReplies']),
         reset: reset,
       ),
     );

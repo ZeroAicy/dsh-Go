@@ -32,6 +32,7 @@ enum AgentSlashAction {
   usage,
   goal,
   compact,
+  exportChat,
   init,
   details,
   subagents,
@@ -42,7 +43,7 @@ enum AgentSlashAction {
 }
 
 /// The action of a row the App runs ([SlashCommandKind.app]).
-AgentSlashAction? agentSlashAction(String name) => switch (name) {
+AgentSlashAction? agentSlashAction(String name, {required String backendId}) => switch (name) {
   'new' || 'clear' => AgentSlashAction.newChat,
   'login' => AgentSlashAction.login,
   'channel' => AgentSlashAction.channel,
@@ -51,6 +52,7 @@ AgentSlashAction? agentSlashAction(String name) => switch (name) {
   'context' || 'usage' || 'cost' => AgentSlashAction.usage,
   'goal' => AgentSlashAction.goal,
   'compact' => AgentSlashAction.compact,
+  'export' when backendId == 'codex' => AgentSlashAction.exportChat,
   'init' => AgentSlashAction.init,
   'status' => AgentSlashAction.details,
   'agents' => AgentSlashAction.subagents,
@@ -79,6 +81,7 @@ List<SlashCommand> agentSlashCommands(L10n l10n, AgentChatView view, {required S
     if (caps.context || caps.compact || transcript.contextMax != null || transcript.rateLimits.isNotEmpty) 'context',
     if (caps.goals) 'goal',
     if (caps.compact) 'compact',
+    if (view.backendId == 'codex') 'export',
     if (caps.init) 'init',
     'status',
     'resume',

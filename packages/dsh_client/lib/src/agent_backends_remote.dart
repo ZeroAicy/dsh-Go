@@ -233,8 +233,7 @@ class _AgentRemoteChannel {
     }
     switch (frame['op']) {
       case 'events':
-        _publish(watch, AgentEventsPush(watch.key,
-            asListOrEmpty(frame['events']).map(asMapOrEmpty).toList(growable: false), turn: _turnOf(frame), cost: AgentSessionCost.fromJson(frame['cost'])));
+        _publish(watch, AgentEventsPush._frame(watch.key, frame));
       case 'closed':
         watch.terminal = true;
         _publish(watch, AgentClosedPush(watch.key, asString(frame['reason']) ?? 'closed'));

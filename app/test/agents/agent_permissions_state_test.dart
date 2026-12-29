@@ -5,6 +5,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:dsh_app/l10n/l10n.dart';
 import 'package:dsh_app/state/agent_backend_state.dart';
 import 'package:dsh_app/state/agent_settings_state.dart';
 import 'package:dsh_app/state/agent_transcript_cache.dart';
@@ -131,6 +132,77 @@ Map<String, Object?> _attachment(
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('Codex retains the same chat on refused resume, retry and refused deletion', () async {
+    const host = HostRef.ssh('codex-retry');
+    const preference = 'agent_session.ssh.codex-retry.codex';
+    SharedPreferences.setMockInitialValues({});
+    final dir = await Directory.systemTemp.createTemp('codex_retry_');
+    addTearDown(() => dir.delete(recursive: true));
+    final cache = AgentTranscriptCache(root: () async => dir);
+    cache.write('ssh.codex-retry', 'codex/saved', [
+      {'type': 'session.ready', 'title': 'Old'},
+    ]);
+    final server = _FakeAgentServer();
+    server.handlers['attach'] = (request, socket) => socket.push({
+      'id': request['id'],
+      'ok': false,
+      'error': {'code': 'not-live', 'message': 'closed'},
+    });
+    server.handlers['open'] = (request, socket) => socket.push({
+      'id': request['id'],
+      'ok': false,
+      'error': {
+        'code': 'failed',
+        'message': '找不到 Codex 会话 saved（This chat uses a model provider no longer configured）',
+      },
+    });
+    final client = server.client();
+    addTearDown(client.close);
+    final container = ProviderContainer(
+      overrides: [
+        activeHostProvider.overrideWith(() => _FixedHost(host)),
+        activeAgentBackendProvider.overrideWithValue('codex'),
+        agentTranscriptCacheProvider.overrideWithValue(cache),
+        agentBackendsConnectionProvider.overrideWithValue(
+          HostConnection(client: client, isLocal: false, kind: HostKind.ssh, hostId: host.id),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    final controller = container.read(agentChatProvider.notifier);
+    await controller.resume(const AgentSessionSummary(id: 'saved', cwd: '/work', title: 'Old'));
+    expect(await controller.send('message'), isFalse);
+    expect(container.read(agentChatProvider).error, appL10n.agentCodexProviderMissing);
+    expect(container.read(agentChatProvider).retryable, isTrue);
+    await controller.retry();
+    expect(server.requests.where((request) => request['op'] == 'submit'), isEmpty);
+    for (final request in server.requests.where((request) => request['op'] == 'open')) {
+      expect(request['target'], {'kind': 'resume', 'sessionId': 'saved', 'cwd': '/work'});
+    }
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString(preference), contains('saved'));
+    server.handlers['session-manage'] = (request, socket) => socket.push({
+      'id': request['id'],
+      'ok': false,
+      'error': {'code': 'session-busy', 'message': 'busy'},
+    });
+    await expectLater(controller.deleteSavedSession('saved', confirmed: true), throwsA(isA<DshRemoteException>()));
+    expect(container.read(agentChatProvider).sessionId, 'saved');
+    expect(cache.peek('ssh.codex-retry', 'codex/saved'), isNotNull);
+    server.handlers['session-manage'] = (request, socket) => socket.push({
+      'id': request['id'],
+      'ok': true,
+      'result': {'sessionId': request['sessionId'], 'action': request['action']},
+    });
+    await controller.renameSavedSession('saved', 'Renamed');
+    expect(container.read(agentChatProvider).title, 'Renamed');
+    await controller.deleteSavedSession('saved', confirmed: true);
+    expect(container.read(agentChatProvider).sessionId, isNull);
+    expect(prefs.getString(preference), isNull);
+    expect(cache.peek('ssh.codex-retry', 'codex/saved'), isNull);
+    await cache.flush();
+  });
 
   test('mode helpers cover dsh, codex, advertised modes, and bypass detection', () {
     expect(agentKnownModes('dsh').map((m) => m.id), ['default', 'bypassPermissions']);

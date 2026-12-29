@@ -55,6 +55,7 @@ import 'agent_providers_page.dart' show agentSignsInPerService;
 import 'agent_scan_widgets.dart';
 import 'agent_sign_in_page.dart';
 import 'channels/channel_bits.dart' show agentRouteLabel;
+import 'codex_compaction_card.dart';
 import 'model_channels_page.dart';
 
 /// The host sheet's dot and word for [backend].
@@ -376,6 +377,7 @@ class _AgentSettingsPageState extends ConsumerState<AgentSettingsPage> {
               ),
               gap,
               _NewChatDefaults(backendId: _id, label: backend.label),
+              if (_id == 'codex') CodexCompactionCard(key: ValueKey(connection)),
               AgentInventoryCard(backendId: _id),
               ListPageCard(
                 children: [

@@ -318,6 +318,7 @@ class AgentChatView {
     this.revision = 0,
     this.pending,
     this.session,
+    this.codexReplies,
     this.saved,
     this.pendingMode,
     this.capabilities = const AgentSessionCapabilities(),
@@ -349,6 +350,7 @@ class AgentChatView {
   /// The message sent but not yet recorded by the backend.
   final PendingPrompt? pending;
   final AgentLiveSession? session;
+  final int? codexReplies;
 
   /// The conversation on screen while its session is not attached: it is
   /// opening, or it does not run on the Host (what the phone kept of it
@@ -408,6 +410,7 @@ class AgentChatView {
     revision: revision,
     pending: pending,
     session: session,
+    codexReplies: codexReplies,
     saved: saved,
     pendingMode: pendingMode,
     capabilities: capabilities,
@@ -424,6 +427,7 @@ class AgentChatView {
 
   /// The session's own title; until its log says one, the list's.
   String? get title {
+    if (session == null && backendId == 'codex' && saved?.title.isNotEmpty == true) return saved!.title;
     final title = transcript.title;
     if (title != null && title.isNotEmpty) return title;
     return session?.title ?? saved?.title;
@@ -489,6 +493,7 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   /// The running turn as last seen: what 停止 names.
   AgentTurnTarget? _turn;
+  int? _codexReplies;
   late HostRef _host;
   late String _backend;
   late AgentTranscriptCache _cache;
@@ -577,6 +582,7 @@ class AgentChatController extends Notifier<AgentChatView> {
     _touched = false;
     _pending = null;
     _turn = null;
+    _codexReplies = null;
     _again = null;
     _pendingMode = null;
     _commandsRevision = 0;
@@ -722,8 +728,25 @@ class AgentChatController extends Notifier<AgentChatView> {
   }
 
   /// Starts [saved]'s agent again on the Host, with its history.
-  Future<AgentAttachment> _resume(AgentChannel channel, AgentConversation saved, {String? mode}) =>
-      channel.resume(_backend, saved.sessionId, cwd: saved.cwd.isEmpty ? null : saved.cwd, lang: _lang, mode: mode);
+  Future<AgentAttachment> _resume(AgentChannel channel, AgentConversation saved, {String? mode}) async {
+    try {
+      return await channel.resume(
+        _backend,
+        saved.sessionId,
+        cwd: saved.cwd.isEmpty ? null : saved.cwd,
+        lang: _lang,
+        mode: mode,
+      );
+    } on DshRemoteException catch (error) {
+      if (_backend != 'codex') rethrow;
+      final detail = _legacyCodexFailure.firstMatch(error.message)?.group(1) ?? error.message;
+      if (detail.contains('model provider') && detail.contains('no longer configured')) {
+        throw DshRemoteException('agent-backends/codex-resume-failed', appL10n.agentCodexProviderMissing);
+      }
+      if (detail != error.message) throw DshRemoteException('agent-backends/codex-resume-failed', detail);
+      rethrow;
+    }
+  }
 
   /// Settles [saved] on screen: attached where it runs on the Host; where it
   /// does not, asleep with what the phone kept of it, or resumed as [wake]
@@ -823,7 +846,7 @@ class AgentChatController extends Notifier<AgentChatView> {
           retryable: late,
         );
         if (!_reattaching) _retry(const Duration(seconds: 2));
-      case _Problem.gone:
+      case _Problem.gone when _backend != 'codex':
         unawaited(_remember(null));
         _cache.drop(_hostKey, '$_backend/${saved.sessionId}');
         if (_events.isEmpty) {
@@ -868,6 +891,7 @@ class AgentChatController extends Notifier<AgentChatView> {
   void _adopt(AgentAttachment attachment) {
     final session = attachment.session;
     _turn = session.turn;
+    _codexReplies = session.codexReplies;
     // The log already on screen (kept from last time) changes nothing there,
     // and is in the cache as it is.
     if (_touched || _key != session.key || !_sameLog(_events, attachment.events)) {
@@ -1062,6 +1086,7 @@ class AgentChatController extends Notifier<AgentChatView> {
       case AgentEventsPush(:final key, :final events, :final turn, :final reset) when key == state.session?.key:
         final wasRunning = _transcript.running;
         _turn = turn;
+        _codexReplies = push.codexReplies;
         if (reset) {
           _transcript.reset(events);
           _touched = false;
@@ -1146,12 +1171,14 @@ class AgentChatController extends Notifier<AgentChatView> {
     bool retryable = false,
   }) {
     _cancelFlush();
+    final live = identical(session, _same) ? state.session : session as AgentLiveSession?;
     return AgentChatView(
       backendId: _backend,
       transcript: _transcript,
       revision: ++_revision,
       pending: _pending,
-      session: identical(session, _same) ? state.session : session as AgentLiveSession?,
+      session: live,
+      codexReplies: live == null ? null : _codexReplies,
       saved: identical(saved, _same) ? state.saved : saved as AgentConversation?,
       pendingMode: _pendingMode,
       capabilities: capabilities ?? state.capabilities,
@@ -1265,6 +1292,10 @@ class AgentChatController extends Notifier<AgentChatView> {
       // (true: it may have gone). Failing before that, the draft comes back.
       if (!ref.mounted || generation != _generation) return submitted;
       _pending = null;
+      if (!submitted && _backend == 'codex' && state.session == null && state.saved != null) {
+        _openFailed(state.saved!, error, wake: _Wake.always, quiet: false);
+        return false;
+      }
       if (_notLive(error)) _ended();
       if (state.session == null) _rest();
       final unsure =
@@ -1499,6 +1530,26 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   Future<void> renameSession(String title) => _control((key) => _channel!.rename(key, title));
 
+  Future<void> renameSavedSession(String sessionId, String title) async {
+    final channel = _channel;
+    if (channel == null) throw DshTransportException(appL10n.agentBackendOffline);
+    await channel.renameSavedSession(_backend, sessionId, title);
+    if (!ref.mounted || !identical(channel, _channel) || state.sessionId != sessionId || !state.asleep) return;
+    final saved = (sessionId: sessionId, cwd: state.saved!.cwd, title: title);
+    state = _view(saved: saved);
+    await _remember(saved);
+  }
+
+  Future<void> deleteSavedSession(String sessionId, {required bool confirmed}) async {
+    final channel = _channel;
+    if (channel == null) throw DshTransportException(appL10n.agentBackendOffline);
+    final hostKey = _hostKey;
+    final key = '$_backend/$sessionId';
+    await channel.deleteSavedSession(_backend, sessionId, confirmed: confirmed);
+    if (ref.mounted && identical(channel, _channel) && state.conversationKey == key) await newChat();
+    _cache.drop(hostKey, key);
+  }
+
   /// Throws what the Host answers: the page says it beside the server.
   Future<void> reconnectMcp(String server) => _channel!.reconnectMcpServer(state.session!.key, server);
   Future<void> setMcpEnabled(String server, {required bool enabled}) =>
@@ -1656,6 +1707,10 @@ class _Superseded implements Exception {
 
 enum _Problem { tooMany, notInstalled, signIn, timeout, offline, gone, ended, unsure, other }
 
+final _legacyCodexFailure = RegExp(
+  r'^(?:找不到 Codex 会话 [^（]+（|The Codex thread .+? was not found [(])(.+)[）)]$',
+  dotAll: true,
+);
 final _saysGone = RegExp(
   r'(找不到|未找到).*(会话|转录)|(session|thread|conversation|transcript)[^.]* not found|no conversation found',
   caseSensitive: false,

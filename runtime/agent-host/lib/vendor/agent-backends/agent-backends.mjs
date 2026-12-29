@@ -20428,7 +20428,7 @@ function validateCodexBaseUrl(value) {
   } catch {
     return fail();
   }
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && (url.hostname === "localhost" || url.hostname === "127.0.0.1")) || url.username !== "" || url.password !== "") return fail();
+  if (url.protocol !== "https:" && url.protocol !== "http:" || url.username !== "" || url.password !== "") return fail();
   for (const encoded of url.pathname.split("/")) {
     let segment;
     try {
@@ -20565,7 +20565,7 @@ function codexChannelLaunch(profile, tokens) {
     ...token === void 0 ? {} : { ["model_providers." + provider + ".env_key"]: CODEX_CHANNEL_TOKEN_ENV }
   };
   const env = { ...valid.env, ...token === void 0 ? {} : { [CODEX_CHANNEL_TOKEN_ENV]: token } };
-  return { args: Object.entries(overrides).flatMap(([key, value]) => ["-c", key + "=" + JSON.stringify(value)]), env, injectedEnvKeys: Object.keys(env), provider };
+  return { args: Object.entries(overrides).flatMap(([key, value]) => ["-c", key + "=" + JSON.stringify(value)]), env, injectedEnvKeys: Object.keys(env), provider, overrides };
 }
 function settingsImport(config, env) {
   const provider = str3(config?.model_provider);
@@ -21908,6 +21908,7 @@ function createCodexCatalog(deps) {
   };
   return {
     deleteAction: "archive",
+    deletePermanently: (threadId, cwd) => borrow(cwd, (hub) => hub.call("thread/delete", { threadId })),
     ...deps.snapshotKey === void 0 ? {} : { snapshotKey: deps.snapshotKey },
     list(scope = {}, onPartial) {
       const cwd = scope.allProjects === true ? void 0 : scope.cwd ?? deps.cwd();
@@ -22483,11 +22484,12 @@ function forgotten2(current, threadId) {
   if (current.lastSession === threadId) delete next.lastSession;
   return next;
 }
-function resolveCodexStartOptions(prefs, config, sandboxAvailable, mcpServers) {
+function resolveCodexStartOptions(prefs, config, sandboxAvailable, mcpServers, tokenLimit) {
   const mode = prefs.mode === void 0 ? void 0 : codexModeParams(prefs.mode, sandboxAvailable);
   const defaults = CODEX_MODE_PARAMS[sandboxAvailable === false ? "full-access" : DEFAULT_CODEX_MODE];
   const nativeProfile = sandboxAvailable === false && config?.default_permissions != null;
   const threadConfig = prefs.effort === void 0 ? {} : { model_reasoning_effort: prefs.effort };
+  if (tokenLimit != null) threadConfig.model_auto_compact_token_limit = tokenLimit;
   for (const { name, command, args, env, trusted } of mcpServers ?? []) {
     threadConfig[`mcp_servers.${name}.command`] = command;
     threadConfig[`mcp_servers.${name}.args`] = args;
@@ -23153,6 +23155,9 @@ function createCodexHub(settings, deps = {}) {
         retainers -= 1;
         if (retainers === 0 && state !== "closed") scheduleIdle();
       };
+    },
+    closeUnusedChannel() {
+      if (retainers === 0 && settings.credentialMode === "channel") return hub.close();
     },
     close() {
       if (closing !== void 0) return closing;
@@ -25714,6 +25719,10 @@ function createInputQueue(deps) {
     ...queue.map((entry) => ({ id: entry.id, text: entry.text, placement: entry.placement }))
   ];
   const pendingEvent = (change) => ({ type: "pending.changed", items: snapshot(), ...change });
+  const queueFollowup = (entry) => {
+    queue.push({ ...entry, placement: "followup" });
+    deps.emit([pendingEvent()]);
+  };
   const clearForceTimer = () => {
     if (forceTimer === void 0) return;
     deps.clock.clearTimeout(forceTimer);
@@ -25773,13 +25782,14 @@ function createInputQueue(deps) {
   const steer = async (entry) => {
     const turnId = activeTurnId ?? await starting;
     if (turnId === void 0) {
-      queue.push(entry);
+      queueFollowup(entry);
       drain();
       return { accepted: true };
     }
     steered.set(entry.id, entry);
     try {
       await deps.call(CLIENT.turnSteer, { threadId: deps.threadId, expectedTurnId: turnId, clientUserMessageId: entry.id, input: entry.input });
+      if (steered.has(entry.id)) deps.emit([pendingEvent()]);
       return { accepted: true };
     } catch (error) {
       const tracked = steered.delete(entry.id);
@@ -25788,7 +25798,7 @@ function createInputQueue(deps) {
       const code = rpcCode(error);
       if ((tracked || entry.settled === "recorded") && (code === RPC_ERROR.invalidRequest || code === RPC_ERROR.invalidParams)) {
         deps.debug(`codex: turn/steer refused (${errorText2(error)}); queued as a follow-up`);
-        queue.push(entry);
+        queueFollowup(entry);
         if (!steerFallbackSaid) {
           steerFallbackSaid = true;
           deps.emit([{ type: "notice", level: "info", text: codexText("codex-steer-fallback") }]);
@@ -25856,6 +25866,7 @@ function createInputQueue(deps) {
         const rest = queue.filter((entry) => entry.urgent !== true);
         queue = [...urgent, ...leftover.map((entry) => ({ ...entry, placement: "followup" })), ...rest];
         for (const entry of leftover) entry.settled = "requeued";
+        events.push(pendingEvent());
       }
     }
     if (events.length > 0) deps.emit(events);
@@ -25877,7 +25888,7 @@ function createInputQueue(deps) {
       if (deps.closed()) throw new Error(codexText("codex-session-closed"));
       const entry = { id: input.clientMessageId, text: input.text, input: [...wireInput ?? userInputOf(input), ...pictureInputs], placement: placement === "steer" ? "steer" : "followup" };
       if (offline) {
-        queue.push(entry);
+        queueFollowup(entry);
         return { accepted: true };
       }
       if (activeTurnId === void 0 && starting === void 0) return startTurn(entry);
@@ -25892,7 +25903,7 @@ function createInputQueue(deps) {
           });
           return { accepted: true };
         default:
-          queue.push(entry);
+          queueFollowup(entry);
           return { accepted: true };
       }
     },
@@ -26029,7 +26040,7 @@ function openedThread(response, fallbackCwd, sandboxAvailable) {
 function openFailureText(error, threadId) {
   const message = errorText2(error);
   if (/already has an active writer/iu.test(message)) return codexText("codex-thread-busy", { id: threadId ?? "" });
-  if (threadId !== void 0 && rpcCode(error) === RPC_ERROR.invalidRequest) return codexText("codex-resume-not-found", { id: threadId, err: message });
+  if (threadId !== void 0 && rpcCode(error) === RPC_ERROR.invalidRequest && /^(?:no rollout found for thread id|thread (?:not found|does not exist))/iu.test(message)) return codexText("codex-resume-not-found", { id: threadId, err: message });
   return message;
 }
 async function openCodexSession(deps) {
@@ -26042,7 +26053,12 @@ async function openCodexSession(deps) {
   const actualModel = (id) => Object.hasOwn(channelModels, id) ? channelModels[id] : id;
   const prefs = deps.prefs.read();
   const startPrefs = prefs.model === void 0 ? prefs : { ...prefs, model: actualModel(prefs.model) };
-  const startOverrides = resolveCodexStartOptions(startPrefs, deps.config, deps.host.sandboxAvailable, deps.host.mcpServers);
+  const threadOptions = (...args) => {
+    const options = resolveCodexStartOptions(...args);
+    if (deps.resumeConfig) options.config = { ...options.config, ...deps.resumeConfig };
+    return options;
+  };
+  const startOverrides = threadOptions(startPrefs, deps.config, deps.host.sandboxAvailable, deps.host.mcpServers, deps.host.codexTokenLimit);
   const held = [];
   let sink;
   const holding = {
@@ -26094,11 +26110,11 @@ async function openCodexSession(deps) {
   let threadId = opened.threadId;
   const ctx = createItemContext({ cwd: opened.cwd, debug, model: opened.model, ...deps.now === void 0 ? {} : { now: deps.now } });
   const settings = { model: opened.model, effort: opened.effort, modeId: opened.modeId, permissionMode: opened.permissionMode, approvalPolicy: opened.approvalPolicy, sandboxPolicy: opened.sandboxPolicy, collaborationMode: opened.collaborationMode };
-  const resumeOverrides = () => resolveCodexStartOptions({
+  const resumeOverrides = () => threadOptions({
     ...isCodexModeId(settings.permissionMode) ? { mode: settings.permissionMode } : {},
     ...settings.effort === null ? {} : { effort: settings.effort },
     ...settings.model === "" ? {} : { model: settings.model }
-  }, void 0, deps.host.sandboxAvailable, deps.host.mcpServers);
+  }, void 0, deps.host.sandboxAvailable, deps.host.mcpServers, deps.host.codexTokenLimit);
   const historyResponse = deps.target.kind === "resume" ? response : { initialTurnsPage: { data: [], nextCursor: null } };
   let history = createCodexTranscriptHistory({ hub, get threadId() {
     return threadId;
@@ -26801,6 +26817,7 @@ ${plan}`);
         }
         detach?.();
         deps.release();
+        await hub.closeUnusedChannel();
         emit([{ type: "session.status", status: "disposed" }], "none", true);
         listeners.clear();
         backlog.length = 0;
@@ -26822,6 +26839,15 @@ ${plan}`);
 
 // src/backends/codex/backend.ts
 var STDERR_NOISE = [/bubblewrap/iu, /could not create PATH aliases/iu];
+function codexResumeConfig(launch, recorded) {
+  if (!launch.provider || recorded === launch.provider || !/^dshtui-[a-z0-9][a-z0-9_-]*$/iu.test(recorded)) return;
+  const prefix = 'model_providers.' + launch.provider + '.';
+  const config = {};
+  for (const [key, value] of Object.entries(launch.overrides)) {
+    if (key.startsWith(prefix)) config['model_providers.' + recorded + '.' + key.slice(prefix.length)] = value;
+  }
+  return config;
+}
 async function prepareCodexRuntime(target, host, options = {}) {
   const env = options.env !== void 0 ? normalizeEnv(options.env) : host.env !== void 0 ? normalizeEnv(process.env, host.env) : normalizeEnv(process.env);
   const channels = createCodexChannelsRuntime({ store: options.channels ?? (host.dataDir === void 0 ? memoryCodexChannels() : fileCodexChannels(host.dataDir, host.debug)), tokens: host.tokenStore, env });
@@ -26858,14 +26884,16 @@ async function prepareCodexRuntime(target, host, options = {}) {
   try {
     await hub.ready;
     let locationKnown = true;
-    if (target.kind === "resume" && target.cwd === void 0) {
+    let resumeConfig;
+    if (target.kind === "resume" && (target.cwd === void 0 || launch.provider)) {
       try {
         const answer = rec4(await hub.call(CLIENT.threadRead, { threadId: target.sessionId, includeTurns: false }));
-        const recorded = str3(rec4(answer?.thread)?.cwd);
+        resumeConfig = codexResumeConfig(launch, answer?.thread?.modelProvider);
+        const recorded = target.cwd ?? str3(rec4(answer?.thread)?.cwd);
         if (recorded === void 0 || recorded === "") locationKnown = false;
         else cwd = recorded;
       } catch {
-        locationKnown = false;
+        locationKnown = target.cwd !== void 0;
       }
     }
     let config;
@@ -26975,6 +27003,7 @@ async function prepareCodexRuntime(target, host, options = {}) {
       auth,
       channels,
       channelModels,
+      resumeConfig,
       codexHome: resolve4(settings.cwd, str3(hub.info?.codexHome) || codexHomeDir(settings.env)),
       catalogSource: catalogSource(settings.env, hub.info?.codexHome),
       ...startNotices === void 0 ? {} : { startNotices },

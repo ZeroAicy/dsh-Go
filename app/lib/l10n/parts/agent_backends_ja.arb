@@ -1,4 +1,5 @@
 {
+  "agentHistoryHostOutdated": "ホストのセッション管理機能が更新されていません。Android ではランタイムを再構築してから APK をビルド・インストールし、エンジンを再起動してください。PC ではホストプログラムを更新して再起動してください。",
   "agentBackendGroup": "エージェントエンジン",
   "agentBackendDsh": "DSH",
   "agentBackendDshSubtitle": "DSH Go 内蔵",
@@ -107,7 +108,11 @@
   "modelChannelRemove": "チャンネルを削除",
   "modelChannelRemoveBody": "このチャンネルを使用中のすべてのエージェントから解除され、アカウントログインに戻ります。",
   "agentSettingsChannels": "モデルチャンネル",
-  "agentOpenGone": "このセッションはホスト上にもう存在しません。新しいチャットを始めてください",
+  "agentOpenGone": "セッションが見つかりません。ホストと履歴の保存先を確認してください。",
+  "agentCodexProviderMissing": "元のプロバイダーが利用できません。Codex のチャンネルを確認するか、ホストを更新して再試行してください。",
+  "agentHistoryBusy": "セッションは使用中です。タスクの完了を待つか、使用中のプロセスを閉じて再試行してください。",
+  "agentHistoryUnsupported": "このホストまたは Codex のバージョンでは操作できません。更新して再試行してください。",
+  "agentHistoryDeleteBody": "この Codex セッションと履歴をホストから完全に削除しますか？ 元に戻せません。ワークスペースのファイルは削除されません。",
   "agentSessionEnded": "このセッションはホスト上で停止しています。次のメッセージを送信すると再開します",
   "agentOpeningSession": "セッションを開いています",
   "agentAsleep": "休止中",

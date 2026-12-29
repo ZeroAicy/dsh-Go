@@ -12,6 +12,15 @@
       }
     }
   },
+  "agentCodexAutoCompact": "Auto-compact by reply count",
+  "agentCodexForceStop": "Force stop at the stop threshold",
+  "agentCodexTokenLimit": "Native compaction limit (tokens)",
+  "agentCodexCompactAt": "Replies before compaction",
+  "agentCodexStopAt": "Replies before forced stop",
+  "agentCodexReplies": "Replies in this chat",
+  "agentCodexThresholdError": "Use positive integers. The stop threshold must be higher than the compaction threshold.",
+  "agentCodexAutoResume": "Compact and resume at the reply limit",
+  "agentCodexCompactionHint": "Replies include subagents. By default compaction waits for the turn to finish. Auto-resume interrupts at the reply limit and sends “Continue” in a new turn after successful compaction. Forced stops alone require manual resumption. The independent native token limit applies on opening or reopening a session. Leave blank for Codex settings.",
   "agentSettingsDefaults": "New chat defaults",
   "agentSettingsDefaultsUnknown": "Model, thinking and permissions",
   "agentSettingsDefaultsLater": "Available after your first chat",

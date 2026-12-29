@@ -18,7 +18,7 @@
   "agentApiKeyCustom": "Свой",
   "agentApiKeyCustomClaudeHint": "Адрес, совместимый с API Anthropic",
   "agentApiKeyCustomCodexHint": "Адрес, совместимый с OpenAI Responses API",
-  "agentApiKeyUrlInvalid": "Адрес должен начинаться с https:// и не содержать логин, параметры запроса или ключ",
+  "agentApiKeyUrlInvalid": "Используйте http:// или https:// без учётных данных, параметров запроса, фрагментов и ключей. В режиме шлюза HTTP доступен только для localhost и локальной сети.",
   "agentApiKeyMissing": "Введите API-ключ",
   "agentApiKeyInvalid": "Ключ не должен содержать пробелов или не-ASCII символов",
   "agentApiKeyStaysOnHost": "Хранится только на хосте и больше не отображается",

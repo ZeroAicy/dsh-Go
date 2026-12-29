@@ -1632,6 +1632,13 @@ def cmd_assemble(args):
                  "pnpm", pnpm_drop_reason)
     if args.bridge:
         add_tree(args.bridge, DSH_GO_BRIDGE.lstrip("/"), "bridge", lambda rel, abi, prune: None)
+        prefix = DSH_GO_BRIDGE.lstrip("/") + "/"
+        report["bridgeSources"] = {
+            path[len(prefix):]: hashlib.sha256(entry.read()).hexdigest()
+            for path, entry in entries.items()
+            if entry.origin == "bridge" and entry.kind == "file"
+            and "node_modules" not in path[len(prefix):].split("/")
+        }
 
     # 4. dsh-app overlay (wins over everything above)
     for p, e in overlay_entries(runtime_info, with_python=bool(args.python), with_pnpm=bool(args.pnpm_prefix),
@@ -1897,7 +1904,8 @@ def cmd_manifest(args):
         "ubuntuVersion": v["ubuntuVersion"],
         "prootVersion": v["prootVersion"],
         "dshPatches": v.get("dshPatches", []),
-        "dshGoBridge": {"version": v["dshGoBridge"], "path": DSH_GO_BRIDGE} if v.get("dshGoBridge") else None,
+        "dshGoBridge": {"version": v["dshGoBridge"], "path": DSH_GO_BRIDGE,
+                        "sources": report.get("bridgeSources")} if v.get("dshGoBridge") else None,
         "tallocVersion": v["tallocVersion"],
         "androidShmemVersion": v["androidShmemVersion"],
         "npmRegistry": "https://registry.npmmirror.com",

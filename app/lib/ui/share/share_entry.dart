@@ -12,12 +12,15 @@ import '../../l10n/l10n.dart';
 import '../../share_code/conversation_redact.dart' show redactText;
 import '../../share_code/conversation_share.dart' show ConversationShare;
 import '../../share_code/plugin_share.dart' show marketPluginShareWebLink;
+import '../../state/agent_backend_state.dart' show AgentChatView;
 import '../../state/artifact_files.dart';
 import '../../state/artifacts.dart';
 import '../../state/chat_state.dart';
 import '../../state/plugins_state.dart' show MarketEntry;
 import '../../state/sessions_state.dart';
 import '../chat/render/code_block.dart' show languageForPath;
+import '../common/brief_notice.dart';
+import '../replay/conversation_out.dart' show ConversationFormat;
 import '../replay/replay_scope.dart';
 import '../session/workspace_files.dart' show formatBytes;
 import 'share_content.dart';
@@ -46,7 +49,7 @@ Future<void> shareReply(BuildContext context, AssistantChatItem reply) async {
     return showSharePanel(context, ConversationSubject(replay: source, reply: done));
   }
   if (AgentShareScope.maybeOf(context) case final agent?) {
-    return showSharePanel(context, ConversationSubject(replay: agent.source(), reply: reply));
+    return showSharePanel(context, ConversationSubject(replay: _agentSource(agent.view, agent.label), reply: reply));
   }
   final sessionId = ProviderScope.containerOf(context, listen: false).read(currentSessionProvider);
   if (sessionId == null) return;
@@ -56,29 +59,36 @@ Future<void> shareReply(BuildContext context, AssistantChatItem reply) async {
 /// An external agent's conversation: 「分享」 inside it shares it, never the
 /// DSH chat behind it. Read when 分享 is tapped, so it does not rebuild rows.
 class AgentShareScope extends InheritedWidget {
-  const AgentShareScope({
-    super.key,
-    required this.title,
-    required this.items,
-    required this.turns,
-    this.model,
-    required super.child,
-  });
+  const AgentShareScope({super.key, required this.view, required this.label, required super.child});
 
-  final String title;
-  final List<ChatItem> items;
-  final List<TurnTrace> turns;
-  final String? model;
+  final AgentChatView view;
+  final String label;
 
   static AgentShareScope? maybeOf(BuildContext context) => context.getInheritedWidgetOfExactType<AgentShareScope>();
 
-  ReplaySource source() => ReplaySource(
-    share: ConversationShare(title: title, start: DateTime.now(), entries: const [], model: model),
-    state: ChatState(items: items, turns: turns, title: title, loading: false),
-  );
-
   @override
   bool updateShouldNotify(AgentShareScope oldWidget) => false;
+}
+
+ReplaySource _agentSource(AgentChatView view, String label) {
+  final title = view.title?.isNotEmpty == true ? view.title! : label;
+  return ReplaySource(
+    share: ConversationShare(title: title, start: DateTime.now(), entries: const [], model: view.model),
+    state: ChatState(items: view.items, turns: view.turns, title: title, loading: false),
+  );
+}
+
+/// /export uses the transcript on screen, including a sleeping session's cached history.
+Future<void> exportAgentConversation(BuildContext context, AgentChatView view, String label) async {
+  if (shareableItems(view.items).isEmpty) {
+    showBriefNotice(context, context.l10n.viewShareEmpty);
+    return;
+  }
+  return showSharePanel(
+    context,
+    ConversationSubject(replay: _agentSource(view, label)),
+    initialFileFormat: ConversationFormat.markdown,
+  );
 }
 
 /// 「分享」 on a conversation (the drawer): the panel at 「整段对话」. Works for

@@ -107,6 +107,17 @@ class LayerPackaging(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return out, json.loads((out / 'report.json').read_text())
 
+    def test_manifest_records_the_bridge_sources_in_the_archive(self):
+        dependency = self.bridge.parents[1] / 'node_modules/example/index.js'
+        dependency.parent.mkdir(parents=True)
+        dependency.write_text('installed dependency')
+        out, report = self.build('bridge-sources')
+        expected = {'lib/index.js': hashlib.sha256(self.bridge.read_bytes()).hexdigest()}
+        self.assertEqual(report['bridgeSources'], expected)
+        self.manifest(out)
+        manifest = json.loads((out / 'manifest.json').read_text())
+        self.assertEqual(manifest['dshGoBridge']['sources'], expected)
+
     def manifest(self, out, *, check=True):
         result = subprocess.run([sys.executable, '-I', str(HERE / 'lib/rtbuild.py'), 'manifest',
                                  '--abi', 'arm64-v8a', '--report', str(out / 'report.json'),

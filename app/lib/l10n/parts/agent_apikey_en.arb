@@ -39,7 +39,7 @@
   "agentApiKeyCustom": "Custom",
   "agentApiKeyCustomClaudeHint": "An Anthropic-compatible endpoint",
   "agentApiKeyCustomCodexHint": "An endpoint that speaks the OpenAI Responses API",
-  "agentApiKeyUrlInvalid": "Use an https:// address without credentials, a query or a key in it",
+  "agentApiKeyUrlInvalid": "Use http:// or https:// without credentials, query parameters, fragments or API keys. In gateway mode, HTTP is limited to localhost and LAN addresses.",
   "agentApiKeyMissing": "Enter the API key",
   "agentApiKeyInvalid": "The key can't contain spaces or non-ASCII characters",
   "agentApiKeyStaysOnHost": "Kept on the Host only and not shown again",

@@ -1805,7 +1805,8 @@ class L10nJa extends L10n {
   String get agentApiKeyCustomCodexHint => 'OpenAI Responses API 互換のエンドポイント URL';
 
   @override
-  String get agentApiKeyUrlInvalid => 'https:// で始まり、認証情報・クエリ・キーを含まないアドレスを入力してください';
+  String get agentApiKeyUrlInvalid =>
+      'http:// または https:// で始まり、認証情報・クエリ・フラグメント・キーを含まないアドレスを入力してください。ゲートウェイモードで HTTP を使えるのは localhost と LAN のみです。';
 
   @override
   String get agentApiKeyMissing => 'APIキーを入力してください';
@@ -1834,6 +1835,10 @@ class L10nJa extends L10n {
   String agentApiKeySaveFailed(String reason) {
     return '保存できませんでした：$reason';
   }
+
+  @override
+  String get agentHistoryHostOutdated =>
+      'ホストのセッション管理機能が更新されていません。Android ではランタイムを再構築してから APK をビルド・インストールし、エンジンを再起動してください。PC ではホストプログラムを更新して再起動してください。';
 
   @override
   String get agentBackendGroup => 'エージェントエンジン';
@@ -2212,7 +2217,19 @@ class L10nJa extends L10n {
   String get agentSettingsChannels => 'モデルチャンネル';
 
   @override
-  String get agentOpenGone => 'このセッションはホスト上にもう存在しません。新しいチャットを始めてください';
+  String get agentOpenGone => 'セッションが見つかりません。ホストと履歴の保存先を確認してください。';
+
+  @override
+  String get agentCodexProviderMissing => '元のプロバイダーが利用できません。Codex のチャンネルを確認するか、ホストを更新して再試行してください。';
+
+  @override
+  String get agentHistoryBusy => 'セッションは使用中です。タスクの完了を待つか、使用中のプロセスを閉じて再試行してください。';
+
+  @override
+  String get agentHistoryUnsupported => 'このホストまたは Codex のバージョンでは操作できません。更新して再試行してください。';
+
+  @override
+  String get agentHistoryDeleteBody => 'この Codex セッションと履歴をホストから完全に削除しますか？ 元に戻せません。ワークスペースのファイルは削除されません。';
 
   @override
   String get agentSessionEnded => 'このセッションはホスト上で停止しています。次のメッセージを送信すると再開します';
@@ -3520,6 +3537,34 @@ class L10nJa extends L10n {
     String _temp0 = intl.Intl.pluralLogic(count, locale: localeName, other: '$count件のキーを保存済み');
     return '$_temp0';
   }
+
+  @override
+  String get agentCodexAutoCompact => '返信数で自動圧縮';
+
+  @override
+  String get agentCodexForceStop => '停止しきい値で強制停止';
+
+  @override
+  String get agentCodexTokenLimit => 'ネイティブ圧縮の上限（トークン）';
+
+  @override
+  String get agentCodexCompactAt => '圧縮を待つ返信数';
+
+  @override
+  String get agentCodexStopAt => '強制停止する返信数';
+
+  @override
+  String get agentCodexReplies => 'このチャットの返信数';
+
+  @override
+  String get agentCodexThresholdError => '正の整数を入力してください。停止の値は圧縮の値より大きくしてください。';
+
+  @override
+  String get agentCodexAutoResume => '返信数で圧縮して自動再開';
+
+  @override
+  String get agentCodexCompactionHint =>
+      'サブエージェントの返信を含みます。通常はターン終了後に圧縮します。自動再開ではしきい値で中断し、圧縮成功後に新しいターンで「続けて」と送信します。強制停止のみの場合は手動で再開します。トークン上限はセッションを開くと適用され、空欄では Codex の設定を使います。';
 
   @override
   String get agentSettingsDefaults => '新しいチャットのデフォルト';

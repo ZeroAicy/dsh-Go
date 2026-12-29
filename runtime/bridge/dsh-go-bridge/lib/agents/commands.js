@@ -422,14 +422,25 @@ export function createAgentCommands(hub, {
       return hub.setBackendPath(backend, message.path ?? null, { locale: message.lang });
     },
     settings(message) {
-      const { idleMinutes, maxLive, scanWsl } = message;
+      const { idleMinutes, maxLive, scanWsl, codexCompaction } = message;
       if (idleMinutes !== undefined && ![0, 5, 10, 30, 60].includes(idleMinutes)) throw bad('idleMinutes must be 0, 5, 10, 30 or 60');
       if (maxLive !== undefined && (!Number.isInteger(maxLive) || maxLive < 1 || maxLive > 16)) throw bad('maxLive must be an integer from 1 to 16');
       if (scanWsl !== undefined && typeof scanWsl !== 'boolean') throw bad('scanWsl must be a boolean');
-      return hub.settings({ idleMinutes, maxLive, scanWsl });
+      return hub.settings({ idleMinutes, maxLive, scanWsl, codexCompaction });
     },
     async sessions(message) {
       return catalog(str(message.backend, 128) ?? '', { cwd: str(message.cwd), locale: message.lang, cached: message.cached === true });
+    },
+    async 'session-manage'(message) {
+      const backendId = str(message.backend, 128), sessionId = str(message.sessionId, 512);
+      const { action } = message;
+      if (!backendId || !sessionId?.trim()) throw bad('backend and sessionId are required');
+      if (action !== 'rename' && action !== 'delete') throw bad('action must be rename or delete');
+      const title = str(message.title, 1024)?.trim();
+      if (action === 'rename' && !title) throw bad('title is required');
+      if (action === 'delete' && message.confirmed !== true) throw bad('deletion requires confirmation');
+      await hub.manageSession({ backendId, sessionId, action, title });
+      return { sessionId, action };
     },
     async preview(message) {
       const sessionId = str(message.sessionId, 512);

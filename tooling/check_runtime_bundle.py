@@ -79,6 +79,16 @@ def check_bundle(flavor):
         if not isinstance(record, dict):
             raise ValueError(f"{manifest_path}: invalid JNI record for {name}")
         check_file(bundle / "jniLibs" / abi / name, record["bytes"], record["sha256"])
+    bridge = ROOT / "runtime/bridge/dsh-go-bridge"
+    sources = {
+        path.relative_to(bridge).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in bridge.rglob("*")
+        if path.is_file() and not path.is_symlink()
+        and "node_modules" not in path.relative_to(bridge).parts
+    }
+    packaged = (manifest.get("dshGoBridge") or {}).get("sources")
+    if not sources or packaged != sources:
+        raise ValueError(f"stale bridge sources in {manifest_path}; rebuild runtime before packaging the APK")
     print(f"runtime verified: {flavor} ({abi}), schema {schema}, {len(archives) + len(jni)} files")
 
 

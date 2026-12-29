@@ -39,6 +39,22 @@ class _Socket extends StreamView<dynamic> implements WebSocket {
 }
 
 void main() {
+  test('managing a saved thread requires a matching host receipt and never falls back to close', () async {
+    final (socket, channel) = fixture();
+    socket.result = {'sessionId': 'old', 'action': 'rename'};
+    await channel.renameSavedSession('codex', 'old', 'New title');
+    socket.result = {'sessionId': 'old', 'action': 'delete'};
+    await channel.deleteSavedSession('codex', 'old', confirmed: true);
+    expect(socket.sent.map((message) => {...message}..remove('id')), [
+      {'op': 'session-manage', 'backend': 'codex', 'sessionId': 'old', 'action': 'rename', 'title': 'New title'},
+      {'op': 'session-manage', 'backend': 'codex', 'sessionId': 'old', 'action': 'delete', 'confirmed': true},
+    ]);
+    await expectLater(channel.deleteSavedSession('codex', 'other', confirmed: true), throwsA(isA<DshProtocolException>()));
+    socket.error = {'code': 'unknown-op', 'message': 'unknown op'};
+    await expectLater(channel.deleteSavedSession('codex', 'old', confirmed: true), throwsA(isA<DshRemoteException>()));
+    expect(socket.sent, hasLength(4));
+  });
+
   test('backend auth preserves the host view and names one explicit action per request', () async {
     final (socket, channel) = fixture();
     const base = {'backend': 'codex', 'method': 'device-code', 'command': 'codex login --device-auth', 'login': true};
@@ -336,6 +352,44 @@ void main() {
       expect(socket.sent.map((r) => (r['op'], r['backend'])), [('install', 'codex'), ('install', 'codex')]);
     } finally { await channel.dispose(); }
     await closed.future;
+  });
+
+  test('Codex settings are Host-owned, disabled is explicit, an old Host cannot silently accept writes', () async {
+    final (socket, channel) = fixture();
+    const policy = (enabled: false, compactAt: 120, stopAt: 150, forceStop: false, autoResume: true, tokenLimit: 80000);
+    const wire = {'enabled': false, 'compactAt': 120, 'stopAt': 150, 'forceStop': false, 'autoResume': true, 'tokenLimit': 80000};
+    socket.result = {'idleMinutes': 5, 'maxLive': 2};
+    expect((await channel.settings()).codexCompaction, isNull);
+    expect(socket.sent.last.containsKey('codexCompaction'), isFalse);
+    await expectLater(
+      channel.settings(codexCompaction: policy),
+      throwsA(isA<DshRemoteException>().having((e) => e.code, 'code', 'agent-backends/unsupported')),
+    );
+    socket.result = {
+      'codexCompaction': {'enabled': true, 'compactAt': 90, 'stopAt': 95},
+    };
+    expect((await channel.settings()).codexCompaction, isNull);
+    socket.result = {'codexCompaction': wire};
+    expect((await channel.settings(codexCompaction: policy)).codexCompaction, policy);
+    expect({...socket.sent.last}..remove('id'), {'op': 'settings', 'codexCompaction': wire});
+    expect((await channel.settings()).codexCompaction, policy);
+    for (final limit in [0, 120, 119, '121', 1.5, 9007199254740992]) {
+      socket.result = {
+        'codexCompaction': {...wire, 'stopAt': limit},
+      };
+      expect((await channel.settings()).codexCompaction, isNull);
+    }
+  });
+
+  test('Codex reply snapshots, zero resets and missing counts are distinct', () async {
+    final (socket, channel) = fixture();
+    socket.result = {'key': 'codex/s', 'codexReplies': 87};
+    expect((await channel.attach('codex/s')).session.codexReplies, 87);
+    for (final count in [88, 0, null]) {
+      final next = channel.pushes.first;
+      socket.push({'op': 'events', 'key': 'codex/s', 'events': [], 'codexReplies': ?count});
+      expect(((await next) as AgentEventsPush).codexReplies, count);
+    }
   });
 
   test('live snapshots, attachments and events retain whole nullable cost reports', () async {

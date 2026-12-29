@@ -1805,7 +1805,7 @@ class L10nZh extends L10n {
   String get agentApiKeyCustomCodexHint => '兼容 OpenAI Responses 接口的地址';
 
   @override
-  String get agentApiKeyUrlInvalid => '地址要以 https:// 开头，不能带账号、查询参数或 Key';
+  String get agentApiKeyUrlInvalid => '地址须以 http:// 或 https:// 开头，不能包含账号、查询参数、片段或 Key。网关模式仅允许本机和局域网使用 HTTP。';
 
   @override
   String get agentApiKeyMissing => '填一下 API Key';
@@ -1834,6 +1834,9 @@ class L10nZh extends L10n {
   String agentApiKeySaveFailed(String reason) {
     return '没能保存：$reason';
   }
+
+  @override
+  String get agentHistoryHostOutdated => '主机会话管理接口尚未更新。手机端请先重建运行时，再构建并安装 APK，然后重启引擎；电脑端请更新并重启主机程序。';
 
   @override
   String get agentBackendGroup => 'Agent 引擎';
@@ -2212,7 +2215,19 @@ class L10nZh extends L10n {
   String get agentSettingsChannels => '模型渠道';
 
   @override
-  String get agentOpenGone => '这个会话在主机上已经不在了，开个新对话吧';
+  String get agentOpenGone => '主机未找到这条会话，请检查当前主机和历史目录';
+
+  @override
+  String get agentCodexProviderMissing => '原会话的模型渠道不可用，请检查 Codex 渠道或更新主机后重试';
+
+  @override
+  String get agentHistoryBusy => '会话正被使用，请等任务结束或关闭占用它的进程后重试';
+
+  @override
+  String get agentHistoryUnsupported => '当前主机或 Codex 版本不支持此操作，请更新后重试';
+
+  @override
+  String get agentHistoryDeleteBody => '将从主机永久删除这条 Codex 会话及其历史记录。此操作无法撤销，不会删除工作区文件。';
 
   @override
   String get agentSessionEnded => '这个会话在主机上停了，再发消息会接着它继续';
@@ -3520,6 +3535,34 @@ class L10nZh extends L10n {
     String _temp0 = intl.Intl.pluralLogic(count, locale: localeName, other: '已保存 $count 个 Key');
     return '$_temp0';
   }
+
+  @override
+  String get agentCodexAutoCompact => '按回复次数自动压缩';
+
+  @override
+  String get agentCodexForceStop => '达到停止阈值时强制停止';
+
+  @override
+  String get agentCodexTokenLimit => '原生压缩阈值（Token）';
+
+  @override
+  String get agentCodexCompactAt => '压缩阈值（回复数）';
+
+  @override
+  String get agentCodexStopAt => '强制停止阈值（回复数）';
+
+  @override
+  String get agentCodexReplies => '当前会话回复数';
+
+  @override
+  String get agentCodexThresholdError => '请输入正整数，停止值必须大于压缩值。';
+
+  @override
+  String get agentCodexAutoResume => '达到回复数后压缩并续跑';
+
+  @override
+  String get agentCodexCompactionHint =>
+      '回复数包含子代理。默认等回合结束再压缩。开启续跑后，达到压缩阈值会中断当前回合，压缩成功后自动发送“继续”开启新回合。单独强制停止需手动继续。原生 Token 压缩独立生效，留空沿用 Codex 配置，新建或重开会话后生效。';
 
   @override
   String get agentSettingsDefaults => '新对话默认值';

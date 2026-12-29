@@ -1,4 +1,5 @@
 {
+  "agentHistoryHostOutdated": "La interfaz de gestión de sesiones del host está desactualizada. En Android, recompila primero el entorno de ejecución, luego compila e instala el APK y reinicia el motor. En un ordenador, actualiza y reinicia el programa del host.",
   "agentBackendGroup": "Motor de agentes",
   "agentBackendDsh": "DSH",
   "agentBackendDshSubtitle": "Integrado en DSH Go",
@@ -107,7 +108,11 @@
   "modelChannelRemove": "Eliminar canal",
   "modelChannelRemoveBody": "Se retirará de todos los agentes que lo usen y volverán a su inicio de sesión con cuenta.",
   "agentSettingsChannels": "Canales de modelos",
-  "agentOpenGone": "Esta sesión ya no existe en el host; inicia un nuevo chat",
+  "agentOpenGone": "No se encontró la sesión. Revisa el host y su directorio de historial.",
+  "agentCodexProviderMissing": "El proveedor original no está disponible. Revisa el canal de Codex o actualiza el host y reintenta.",
+  "agentHistoryBusy": "Sesión en uso. Espera a que termine la tarea o cierra el otro proceso y reintenta.",
+  "agentHistoryUnsupported": "El host o la versión de Codex no admite esta acción. Actualiza y reintenta.",
+  "agentHistoryDeleteBody": "¿Eliminar definitivamente esta sesión de Codex y su historial del host? No se puede deshacer. Los archivos del espacio de trabajo se conservarán.",
   "agentSessionEnded": "Esta sesión se detuvo en el host; tu próximo mensaje la reanudará",
   "agentOpeningSession": "Abriendo sesión",
   "agentAsleep": "En reposo",

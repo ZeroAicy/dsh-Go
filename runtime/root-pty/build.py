@@ -57,7 +57,7 @@ HOSTS = {"linux": "linux-x86_64", "darwin": "darwin-x86_64", "win32": "windows-x
 
 def toolchain(ndk):
     host = HOSTS.get(sys.platform)
-    if host is None or platform.machine().lower() not in ("x86_64", "amd64", "arm64"):
+    if host is None or platform.machine().lower() not in ("x86_64", "amd64", "arm64", "aarch64"):
         raise ValueError(f"unsupported build host {sys.platform}/{platform.machine()}")
     ndk = Path(ndk).resolve()
     binary = ndk / "toolchains/llvm/prebuilt" / host / "bin"

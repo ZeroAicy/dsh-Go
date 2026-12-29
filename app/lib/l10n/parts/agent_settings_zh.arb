@@ -12,6 +12,15 @@
       }
     }
   },
+  "agentCodexAutoCompact": "按回复次数自动压缩",
+  "agentCodexForceStop": "达到停止阈值时强制停止",
+  "agentCodexTokenLimit": "原生压缩阈值（Token）",
+  "agentCodexCompactAt": "压缩阈值（回复数）",
+  "agentCodexStopAt": "强制停止阈值（回复数）",
+  "agentCodexReplies": "当前会话回复数",
+  "agentCodexThresholdError": "请输入正整数，停止值必须大于压缩值。",
+  "agentCodexAutoResume": "达到回复数后压缩并续跑",
+  "agentCodexCompactionHint": "回复数包含子代理。默认等回合结束再压缩。开启续跑后，达到压缩阈值会中断当前回合，压缩成功后自动发送“继续”开启新回合。单独强制停止需手动继续。原生 Token 压缩独立生效，留空沿用 Codex 配置，新建或重开会话后生效。",
   "agentSettingsDefaults": "新对话默认值",
   "agentSettingsDefaultsUnknown": "模型、思考深度和权限模式",
   "agentSettingsDefaultsLater": "开一次对话后可选",

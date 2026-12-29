@@ -236,28 +236,22 @@ function isPrivateLanHost(hostname) {
   return /^172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(host);
 }
 
-/** A base URL as the adapters accept it; Gateway mode also allows private LAN HTTP. */
-export function checkedUrl(module, url, { allowLanHttp = false } = {}) {
+export function gatewayAllowsUrl(url) {
+  return !url.startsWith('http:') || isPrivateLanHost(new URL(url).hostname);
+}
+
+/** Direct accepts HTTP and HTTPS. Gateway HTTP stays local to the host or LAN. */
+export function checkedUrl(module, url, { gateway = false } = {}) {
+  let validated;
   try {
-    return module.validateCodexBaseUrl(url);
+    validated = module.validateCodexBaseUrl(url);
   } catch {
-    if (allowLanHttp && typeof url === 'string') {
-      const input = url.trim();
-      if (input && !/[\s\\]/u.test(input) && !input.includes('?') && !input.includes('#')) {
-        try {
-          const parsed = new URL(input);
-          if (parsed.protocol === 'http:' && !parsed.username && !parsed.password && isPrivateLanHost(parsed.hostname)) {
-            // Reuse vendor path-segment validation on an equivalent https URL.
-            const hostPart = parsed.hostname.includes(':') && !parsed.hostname.startsWith('[') ? `[${parsed.hostname}]` : parsed.hostname;
-            const portPart = parsed.port ? `:${parsed.port}` : '';
-            module.validateCodexBaseUrl(`https://${hostPart}${portPart}${parsed.pathname}`);
-            return parsed.href;
-          }
-        } catch { /* reported below */ }
-      }
-    }
-    throw new AgentError('api-key-url-invalid', 'the base URL must be https (http only for localhost), without credentials, query or fragment');
+    throw new AgentError('api-key-url-invalid', 'the base URL must use http or https, without credentials, query or fragment');
   }
+  if (gateway && !gatewayAllowsUrl(validated)) {
+    throw new AgentError('api-key-url-invalid', 'gateway HTTP requires localhost or a private LAN host');
+  }
+  return validated;
 }
 
 /** A key's name, the key and, when the backend takes one, its validated base URL. */

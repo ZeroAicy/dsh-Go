@@ -164,6 +164,20 @@ test('a changed key reaches every agent that uses the channel', async t => {
   assert.deepEqual(f.piAuth(), { deepseek: { type: 'api_key', key: NEW_KEY.replace('$', '$$$$') } });
 });
 
+test('Direct preserves HTTP endpoints in the active Codex profile without a gateway', async t => {
+  const f = fixture(t);
+  for (const responses of ['http://192.168.0.4:1235/v1', 'http://model.example.com/v1']) {
+    const saved = await f.run({ op: 'channel-save', name: 'Local', transport: 'direct', endpoints: { responses }, key: KEY });
+    assert.equal(saved.ok, true);
+    const used = await f.run({ op: 'channel-use', channelId: saved.result.channel.id, backend: 'codex', on: true });
+    assert.equal(used.ok, true);
+    const profile = f.native('codex');
+    assert.equal(profile.channels.find(row => row.id === profile.active).baseUrl, responses);
+    assert.equal((await f.run({ op: 'channels' })).result.channels.find(row => row.id === profile.active).endpoints.responses, responses);
+    await f.run({ op: 'channel-remove', channelId: saved.result.channel.id });
+  }
+});
+
 test('removing a channel takes it out of every agent first', async t => {
   const f = fixture(t);
   await f.run({ op: 'channel-save', name: 'OpenAI', endpoints: { responses: 'https://api.openai.com/v1' }, models: ['gpt-5.5'], key: KEY });
@@ -206,7 +220,7 @@ test('keys saved through the older ops become channels, one per service and key,
 test('frames are checked at the edge', async t => {
   const f = fixture(t);
   const save = fields => f.run({ op: 'channel-save', name: 'Relay', endpoints: { openai: 'https://relay.example.com' }, key: KEY, ...fields });
-  assert.equal((await save({ endpoints: { openai: 'http://relay.example.com' } })).error.code, 'api-key-url-invalid');
+  assert.equal((await save({ endpoints: { openai: 'ftp://relay.example.com' } })).error.code, 'api-key-url-invalid');
   assert.equal((await save({ endpoints: { grpc: 'https://relay.example.com' } })).error.code, 'bad-request');
   assert.equal((await save({ key: 'two words' })).error.code, 'api-key-invalid');
   assert.equal((await save({ key: undefined })).error.code, 'bad-request');

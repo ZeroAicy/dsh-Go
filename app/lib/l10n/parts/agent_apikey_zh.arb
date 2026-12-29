@@ -39,7 +39,7 @@
   "agentApiKeyCustom": "自定义",
   "agentApiKeyCustomClaudeHint": "兼容 Anthropic 接口的地址",
   "agentApiKeyCustomCodexHint": "兼容 OpenAI Responses 接口的地址",
-  "agentApiKeyUrlInvalid": "地址要以 https:// 开头，不能带账号、查询参数或 Key",
+  "agentApiKeyUrlInvalid": "地址须以 http:// 或 https:// 开头，不能包含账号、查询参数、片段或 Key。网关模式仅允许本机和局域网使用 HTTP。",
   "agentApiKeyMissing": "填一下 API Key",
   "agentApiKeyInvalid": "Key 里不能有空格或中文字符",
   "agentApiKeyStaysOnHost": "只保存在主机上，保存后不会再显示",

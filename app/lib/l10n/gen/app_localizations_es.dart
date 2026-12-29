@@ -1910,7 +1910,8 @@ class L10nEs extends L10n {
   String get agentApiKeyCustomCodexHint => 'Endpoint compatible con la API Responses de OpenAI';
 
   @override
-  String get agentApiKeyUrlInvalid => 'Usa una dirección https:// sin credenciales, parámetros de consulta ni clave';
+  String get agentApiKeyUrlInvalid =>
+      'Usa http:// o https:// sin credenciales, parámetros de consulta, fragmentos ni claves. En modo gateway, HTTP solo se admite en localhost y en la red local.';
 
   @override
   String get agentApiKeyMissing => 'Introduce la clave API';
@@ -1939,6 +1940,10 @@ class L10nEs extends L10n {
   String agentApiKeySaveFailed(String reason) {
     return 'No se pudo guardar: $reason';
   }
+
+  @override
+  String get agentHistoryHostOutdated =>
+      'La interfaz de gestión de sesiones del host está desactualizada. En Android, recompila primero el entorno de ejecución, luego compila e instala el APK y reinicia el motor. En un ordenador, actualiza y reinicia el programa del host.';
 
   @override
   String get agentBackendGroup => 'Motor de agentes';
@@ -2324,7 +2329,21 @@ class L10nEs extends L10n {
   String get agentSettingsChannels => 'Canales de modelos';
 
   @override
-  String get agentOpenGone => 'Esta sesión ya no existe en el host; inicia un nuevo chat';
+  String get agentOpenGone => 'No se encontró la sesión. Revisa el host y su directorio de historial.';
+
+  @override
+  String get agentCodexProviderMissing =>
+      'El proveedor original no está disponible. Revisa el canal de Codex o actualiza el host y reintenta.';
+
+  @override
+  String get agentHistoryBusy => 'Sesión en uso. Espera a que termine la tarea o cierra el otro proceso y reintenta.';
+
+  @override
+  String get agentHistoryUnsupported => 'El host o la versión de Codex no admite esta acción. Actualiza y reintenta.';
+
+  @override
+  String get agentHistoryDeleteBody =>
+      '¿Eliminar definitivamente esta sesión de Codex y su historial del host? No se puede deshacer. Los archivos del espacio de trabajo se conservarán.';
 
   @override
   String get agentSessionEnded => 'Esta sesión se detuvo en el host; tu próximo mensaje la reanudará';
@@ -3682,6 +3701,34 @@ class L10nEs extends L10n {
     );
     return '$_temp0';
   }
+
+  @override
+  String get agentCodexAutoCompact => 'Compactar por número de respuestas';
+
+  @override
+  String get agentCodexForceStop => 'Forzar la parada al llegar al límite';
+
+  @override
+  String get agentCodexTokenLimit => 'Límite nativo (tokens)';
+
+  @override
+  String get agentCodexCompactAt => 'Respuestas para compactar';
+
+  @override
+  String get agentCodexStopAt => 'Respuestas para detener';
+
+  @override
+  String get agentCodexReplies => 'Respuestas en este chat';
+
+  @override
+  String get agentCodexThresholdError => 'Usa enteros positivos. El umbral de parada debe superar al de compactación.';
+
+  @override
+  String get agentCodexAutoResume => 'Compactar y reanudar al alcanzar el límite';
+
+  @override
+  String get agentCodexCompactionHint =>
+      'Se incluyen los subagentes. Normalmente se espera al final del turno. La reanudación automática interrumpe el turno al alcanzar el límite y pide continuar en otro turno tras compactar. La parada forzada sola requiere reanudación manual. El límite de tokens se aplica al abrir la sesión. Déjalo vacío para usar la configuración de Codex.';
 
   @override
   String get agentSettingsDefaults => 'Valores para chats nuevos';

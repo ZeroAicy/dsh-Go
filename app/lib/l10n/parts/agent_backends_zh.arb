@@ -1,4 +1,5 @@
 {
+  "agentHistoryHostOutdated": "主机会话管理接口尚未更新。手机端请先重建运行时，再构建并安装 APK，然后重启引擎；电脑端请更新并重启主机程序。",
   "agentBackendGroup": "Agent 引擎",
   "agentBackendDsh": "DSH",
   "agentBackendDshSubtitle": "DSH Go 自带",
@@ -193,7 +194,11 @@
   "modelChannelRemove": "删除渠道",
   "modelChannelRemoveBody": "会从正在用它的 Agent 那里一并拿走，它们回到账号登录。",
   "agentSettingsChannels": "模型渠道",
-  "agentOpenGone": "这个会话在主机上已经不在了，开个新对话吧",
+  "agentOpenGone": "主机未找到这条会话，请检查当前主机和历史目录",
+  "agentCodexProviderMissing": "原会话的模型渠道不可用，请检查 Codex 渠道或更新主机后重试",
+  "agentHistoryBusy": "会话正被使用，请等任务结束或关闭占用它的进程后重试",
+  "agentHistoryUnsupported": "当前主机或 Codex 版本不支持此操作，请更新后重试",
+  "agentHistoryDeleteBody": "将从主机永久删除这条 Codex 会话及其历史记录。此操作无法撤销，不会删除工作区文件。",
   "agentSessionEnded": "这个会话在主机上停了，再发消息会接着它继续",
   "agentOpeningSession": "正在打开会话",
   "agentAsleep": "已休眠",

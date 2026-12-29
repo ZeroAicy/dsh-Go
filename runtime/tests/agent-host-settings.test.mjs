@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 const MINUTE = 60_000;
+const codexCompaction = { enabled: true, compactAt: 90, stopAt: 95, forceStop: false, autoResume: false, tokenLimit: null };
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const markers = ['DSH_GO_RUNTIME_ROOT', 'DSH_GO_OHOS_NATIVE_LIBRARY_DIR', 'IS_SANDBOX'];
 const open = hub => hub.start({ backendId: 'codex', target: { kind: 'create', cwd: '/settings-fixture' } });
@@ -68,25 +69,25 @@ for (const [name, path] of [['host', '../agent-host/lib/agents/'], ['bridge', '.
   };
   for (const phone of [false, true]) test(`${name}: settings expose ${phone ? 'phone' : 'computer'} defaults without loading a backend`, async t => {
     const f = fixture(t, AgentHub, commandOf, { phone });
-    assert.deepEqual(value(await f.call()), { idleMinutes: phone ? 10 : 30, maxLive: phone ? 2 : 4, phone });
+    assert.deepEqual(value(await f.call()), { idleMinutes: phone ? 10 : 30, maxLive: phone ? 2 : 4, phone, codexCompaction });
     assert.equal(f.loads(), 0);
   });
 
   test(`${name}: partial setting writes serialize and survive a new hub`, async t => {
     const f = fixture(t, AgentHub, commandOf);
     const [idle, limit] = await Promise.all([f.call({ idleMinutes: 5 }), f.call({ maxLive: 8 })]);
-    assert.deepEqual(value(idle), { idleMinutes: 5, maxLive: 4, phone: false });
-    assert.deepEqual(value(limit), { idleMinutes: 5, maxLive: 8, phone: false });
-    assert.deepEqual(value(await f.call({ idleMinutes: 60 })), { idleMinutes: 60, maxLive: 8, phone: false });
+    assert.deepEqual(value(idle), { idleMinutes: 5, maxLive: 4, phone: false, codexCompaction });
+    assert.deepEqual(value(limit), { idleMinutes: 5, maxLive: 8, phone: false, codexCompaction });
+    assert.deepEqual(value(await f.call({ idleMinutes: 60 })), { idleMinutes: 60, maxLive: 8, phone: false, codexCompaction });
     await f.hub.dispose();
-    assert.deepEqual(value(await f.restart().call()), { idleMinutes: 60, maxLive: 8, phone: false });
+    assert.deepEqual(value(await f.restart().call()), { idleMinutes: 60, maxLive: 8, phone: false, codexCompaction });
     assert.equal(f.loads(), 0);
   });
 
   test(`${name}: settings reject invalid boundary values without partially changing the other field`, async t => {
     const f = fixture(t, AgentHub, commandOf);
     value(await f.call({ idleMinutes: 10, maxLive: 16 }));
-    assert.deepEqual(value(await f.call()), { idleMinutes: 10, maxLive: 16, phone: false });
+    assert.deepEqual(value(await f.call()), { idleMinutes: 10, maxLive: 16, phone: false, codexCompaction });
     value(await f.call({ idleMinutes: 10, maxLive: 2 }));
     for (const idleMinutes of [1, '5']) {
       assert.equal((await f.call({ idleMinutes, maxLive: 3 })).error?.code, 'bad-request');
@@ -94,8 +95,27 @@ for (const [name, path] of [['host', '../agent-host/lib/agents/'], ['bridge', '.
     for (const maxLive of [0, 17, 1.5]) {
       assert.equal((await f.call({ idleMinutes: 30, maxLive })).error?.code, 'bad-request');
     }
-    assert.deepEqual(value(await f.call()), { idleMinutes: 10, maxLive: 2, phone: false });
-    assert.deepEqual(value(await f.restart().call()), { idleMinutes: 10, maxLive: 2, phone: false });
+    assert.deepEqual(value(await f.call()), { idleMinutes: 10, maxLive: 2, phone: false, codexCompaction });
+    assert.deepEqual(value(await f.restart().call()), { idleMinutes: 10, maxLive: 2, phone: false, codexCompaction });
+  });
+
+  test(`${name}: Codex limits upgrade existing settings and save atomically with other preferences`, async t => {
+    const f = fixture(t, AgentHub, commandOf);
+    writeFileSync(join(f.root, 'session-settings.json'), JSON.stringify({ idleMinutes: 5, maxLive: 1, scanWsl: false }));
+    assert.deepEqual(value(await f.call()).codexCompaction, codexCompaction);
+    const policy = { enabled: false, compactAt: 119, stopAt: 120, forceStop: false, autoResume: true, tokenLimit: 80000 };
+    const saved = { idleMinutes: 5, maxLive: 3, scanWsl: false, phone: false, codexCompaction: policy };
+    await Promise.all([f.call({ codexCompaction: policy }), f.call({ maxLive: 3 })]);
+    assert.deepEqual(value(await f.call()), saved);
+    for (const invalid of [null, {}, { enabled: 1 }, { compactAt: 0 }, { compactAt: 1.5 }, { stopAt: 119 },
+      { autoResume: 'true' }, { forceStop: 1 }, { tokenLimit: 0 }, { tokenLimit: 1.5 }, { tokenLimit: '80000' },
+      { stopAt: '122' }, { stopAt: 1 }, { stopAt: Number.MAX_SAFE_INTEGER + 1 }]) {
+      const request = invalid && Object.keys(invalid).length ? { ...policy, ...invalid } : invalid;
+      const reply = await f.call({ codexCompaction: request, maxLive: 9 });
+      assert.equal(reply.error?.code, 'bad-request');
+    }
+    assert.deepEqual(value(await f.call()), saved);
+    assert.deepEqual(value(await f.restart().call()), saved);
   });
 
   test(`${name}: admission loads a saved limit and changing it does not close existing busy sessions`, async t => {
@@ -210,7 +230,8 @@ for (const [name, path] of [['host', '../agent-host/lib/agents/'], ['bridge', '.
     rmSync(f.root, { recursive: true });
     writeFileSync(f.root, 'not a directory');
     try {
-      assert.equal((await f.call({ maxLive: 1 })).ok, false);
+      assert.equal((await f.call({ maxLive: 1, codexCompaction: { ...codexCompaction, enabled: false } })).ok, false);
+      assert.deepEqual(value(await f.call()).codexCompaction, codexCompaction);
       assert.equal(value(await f.call()).maxLive, 4);
     } finally {
       rmSync(f.root);

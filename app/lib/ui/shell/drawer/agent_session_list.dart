@@ -14,14 +14,22 @@ import '../../../state/agent_backend_state.dart';
 import '../../../state/hosts_state.dart';
 import '../../../state/session_search.dart' show folderLabel;
 import '../../../state/workspaces_state.dart';
+import '../../bots/bot_sheets.dart' show confirmDelete;
+import '../../common/app_dialog.dart';
+import '../../common/app_sheet.dart';
 import '../../common/empty_view.dart';
+import '../../common/list_page_row.dart';
 import '../../common/pressable.dart';
+import '../../common/sheet_title_bar.dart';
 import '../../common/status_dot.dart';
 import '../../features/feature_format.dart' show formatWhen;
 import '../../theme/app_icons.dart';
 import '../../theme/theme.dart';
+import '../../workspace/text_prompt.dart' show showTextPrompt;
 import '../sessions_drawer.dart' show sessionSelectionColor;
 import 'session_tile.dart';
+
+part 'agent_session_actions.dart';
 
 /// An external agent's saved sessions on the active Host, as last read.
 @immutable
@@ -149,6 +157,7 @@ class AgentSessionsController extends Notifier<AgentSessionsState> {
   void markStale() => _askedAt.remove(_id);
 
   Future<void> _ask() async {
+    final owner = ref;
     final id = _id;
     final client = _client;
     final backend = _backend;
@@ -157,7 +166,7 @@ class AgentSessionsController extends Notifier<AgentSessionsState> {
     final lang = appL10n.localeName.startsWith('zh') ? 'zh' : 'en';
     try {
       final listed = await client.agentBackendSessions(backend, cwd: cwd, lang: lang);
-      if (!ref.mounted || id != _id) return;
+      if (!owner.mounted || id != _id) return;
       final sessions = [...listed]
         ..sort(
           (a, b) => (_validUpdatedAt(b.updatedAt) ?? DateTime(0)).compareTo(_validUpdatedAt(a.updatedAt) ?? DateTime(0)),
@@ -169,8 +178,8 @@ class AgentSessionsController extends Notifier<AgentSessionsState> {
       state = AgentSessionsState(sessions: sessions, loaded: true);
       unawaited(_keep(sessions));
     } catch (_) {
+      if (!owner.mounted || id != _id) return;
       _askedAt.remove(id);
-      if (!ref.mounted || id != _id) return;
       state = AgentSessionsState(sessions: state.sessions, loaded: state.loaded, failed: true);
     }
   }
@@ -352,6 +361,7 @@ class _AgentSessionDrawerListState extends ConsumerState<AgentSessionDrawerList>
             AgentSessionTile(
               key: ValueKey(row.session.id),
               row: row,
+              onManage: backend == 'codex' ? () => showAgentSessionActions(context, row.session) : null,
               // Inside one folder every row would say the same.
               folder: cwd == null,
               onTap: () {
@@ -393,10 +403,11 @@ String agentSessionDetail(AgentSessionSummary session, {bool folder = true, bool
 /// One of an agent's sessions in the drawer: [SessionTile]'s row with a quiet
 /// line under the title (时间 · 文件夹).
 class AgentSessionTile extends StatelessWidget {
-  const AgentSessionTile({super.key, required this.row, required this.onTap, this.folder = true});
+  const AgentSessionTile({super.key, required this.row, required this.onTap, this.onManage, this.folder = true});
 
   final AgentSessionRow row;
   final VoidCallback onTap;
+  final VoidCallback? onManage;
 
   /// Whether the second line names the folder.
   final bool folder;
@@ -423,6 +434,7 @@ class AgentSessionTile extends StatelessWidget {
       ].join(l10n.shellSemanticsSeparator),
       button: true,
       onTap: tap,
+      onLongPress: onManage,
       excludeSemantics: true,
       child: Pressable(
         scale: 0.985,
@@ -431,6 +443,7 @@ class AgentSessionTile extends StatelessWidget {
           type: MaterialType.transparency,
           child: InkWell(
             onTap: tap,
+            onLongPress: feelPress(onManage),
             customBorder: shape,
             mouseCursor: desktop ? SystemMouseCursors.click : null,
             hoverColor: desktop ? desktopHoverFill(context) : null,
@@ -503,6 +516,7 @@ class AgentSessionTile extends StatelessWidget {
                           )
                         : const SizedBox.shrink(key: ValueKey('none')),
                   ),
+                  if (onManage != null) AgentSessionMore(onPressed: onManage!),
                 ],
               ),
             ),

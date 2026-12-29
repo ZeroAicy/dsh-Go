@@ -65,6 +65,7 @@ class _AgentHistorySheetState extends ConsumerState<AgentHistorySheet> {
     final colors = DshColors.of(context);
     final list = ref.watch(agentSessionsProvider(null));
     final rows = ref.watch(agentSessionRowsProvider(null));
+    final codex = ref.watch(activeAgentBackendProvider) == 'codex';
     final Widget body;
     if (rows.isNotEmpty) {
       body = SingleChildScrollView(
@@ -81,6 +82,10 @@ class _AgentHistorySheetState extends ConsumerState<AgentHistorySheet> {
                   final detail => detail,
                 },
                 value: row.running ? const StatusDot(tone: StatusTone.busy, size: 7) : null,
+                trailing: codex
+                    ? AgentSessionMore(onPressed: () => showAgentSessionActions(context, row.session))
+                    : null,
+                onLongPress: codex ? () => showAgentSessionActions(context, row.session) : null,
                 onTap: () => widget.onPick(row.session),
               ),
           ],

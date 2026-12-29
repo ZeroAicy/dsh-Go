@@ -1967,7 +1967,7 @@ class L10nRu extends L10n {
 
   @override
   String get agentApiKeyUrlInvalid =>
-      'Адрес должен начинаться с https:// и не содержать логин, параметры запроса или ключ';
+      'Используйте http:// или https:// без учётных данных, параметров запроса, фрагментов и ключей. В режиме шлюза HTTP доступен только для localhost и локальной сети.';
 
   @override
   String get agentApiKeyMissing => 'Введите API-ключ';
@@ -1996,6 +1996,10 @@ class L10nRu extends L10n {
   String agentApiKeySaveFailed(String reason) {
     return 'Не удалось сохранить: $reason';
   }
+
+  @override
+  String get agentHistoryHostOutdated =>
+      'Интерфейс управления сессиями хоста устарел. На Android сначала пересоберите среду выполнения, затем соберите и установите APK и перезапустите движок. На компьютере обновите и перезапустите программу хоста.';
 
   @override
   String get agentBackendGroup => 'Движок агента';
@@ -2379,7 +2383,23 @@ class L10nRu extends L10n {
   String get agentSettingsChannels => 'Каналы моделей';
 
   @override
-  String get agentOpenGone => 'Этой сессии больше нет на хосте — начните новый чат';
+  String get agentOpenGone => 'Сессия не найдена. Проверьте хост и папку истории.';
+
+  @override
+  String get agentCodexProviderMissing =>
+      'Прежний провайдер модели недоступен. Проверьте канал Codex или обновите хост и повторите попытку.';
+
+  @override
+  String get agentHistoryBusy =>
+      'Сессия занята. Дождитесь завершения задачи или закройте другой процесс и повторите попытку.';
+
+  @override
+  String get agentHistoryUnsupported =>
+      'Хост или версия Codex не поддерживает это действие. Обновите их и повторите попытку.';
+
+  @override
+  String get agentHistoryDeleteBody =>
+      'Навсегда удалить эту сессию Codex и её историю с хоста? Это действие нельзя отменить. Файлы рабочей области останутся на месте.';
 
   @override
   String get agentSessionEnded => 'Сессия на хосте остановлена; следующее сообщение продолжит её';
@@ -3772,6 +3792,35 @@ class L10nRu extends L10n {
     );
     return '$_temp0';
   }
+
+  @override
+  String get agentCodexAutoCompact => 'Автосжатие по числу ответов';
+
+  @override
+  String get agentCodexForceStop => 'Остановить при достижении порога';
+
+  @override
+  String get agentCodexTokenLimit => 'Порог сжатия Codex (токены)';
+
+  @override
+  String get agentCodexCompactAt => 'Ответов до сжатия';
+
+  @override
+  String get agentCodexStopAt => 'Ответов до остановки';
+
+  @override
+  String get agentCodexReplies => 'Ответов в этом чате';
+
+  @override
+  String get agentCodexThresholdError =>
+      'Введите целые положительные числа. Порог остановки должен быть выше порога сжатия.';
+
+  @override
+  String get agentCodexAutoResume => 'Сжимать и продолжать по числу ответов';
+
+  @override
+  String get agentCodexCompactionHint =>
+      'Учитываются субагенты. Обычно сжатие ждёт конца хода. Автопродолжение прерывает ход при достижении порога и после успешного сжатия просит продолжить в новом ходе. При обычной остановке продолжите вручную. Лимит токенов применяется при открытии сеанса. Оставьте поле пустым для настроек Codex.';
 
   @override
   String get agentSettingsDefaults => 'Параметры новых чатов';

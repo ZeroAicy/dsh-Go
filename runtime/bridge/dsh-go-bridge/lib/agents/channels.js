@@ -16,7 +16,7 @@ import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { AgentError } from './errors.js';
 import {
-  activeApiKey, apiKeyRows, backupPiOAuth, checkedKey, checkedUrl, credentialScopeOf,
+  activeApiKey, apiKeyRows, backupPiOAuth, checkedKey, checkedUrl, credentialScopeOf, gatewayAllowsUrl,
   deactivateApiKey, piFile, piHasOAuth, piKey, putApiKey, putPiEndpoint, readPiJson,
   removeApiKey, restorePiOAuth, storeFailed, writeJson,
 } from './api-keys.js';
@@ -121,7 +121,7 @@ function usesOf(channel, key, { rows, auth, bindings }, targetIds) {
 }
 
 /** The addresses the App sent, checked; an empty Gemini address (or any empty address in gateway mode) stays empty. */
-function endpointsOf(module, endpoints, { allowEmpty = false, allowLanHttp = false } = {}) {
+function endpointsOf(module, endpoints, { allowEmpty = false, gateway = false } = {}) {
   if (!isObject(endpoints) || Object.entries(endpoints).some(([protocol, address]) => !PROTOCOLS.includes(protocol)
     || typeof address !== 'string' || address.length > 2048)) {
     throw bad(`endpoints maps ${PROTOCOLS.join(', ')} to an address`);
@@ -129,7 +129,7 @@ function endpointsOf(module, endpoints, { allowEmpty = false, allowLanHttp = fal
   return Object.fromEntries(PROTOCOLS.filter(protocol => endpoints[protocol] !== undefined).map(protocol => [protocol,
     (protocol === 'gemini' || allowEmpty) && !endpoints[protocol].trim()
       ? ''
-      : checkedUrl(module, endpoints[protocol], { allowLanHttp }).replace(/\/$/, '')]));
+      : checkedUrl(module, endpoints[protocol], { gateway }).replace(/\/$/, '')]));
 }
 
 /** The key as typed: absent is undefined, empty is refused. */
@@ -313,7 +313,7 @@ function fieldsOf(module, raw) {
     key: keyOf(raw),
     fields: {
       name,
-      endpoints: endpointsOf(module, raw.endpoints, { allowEmpty: isGateway, allowLanHttp: isGateway }),
+      endpoints: endpointsOf(module, raw.endpoints, { allowEmpty: isGateway, gateway: isGateway }),
       models: [...new Set(models.map(model => model.trim()))],
       ...(piProvider === undefined ? {} : { piProvider }),
       ...(note === undefined ? {} : { note }),
@@ -538,8 +538,8 @@ export class ModelChannels {
     const saved = raw.channelId === undefined ? undefined : this.#find(this.#readStore().channels, raw.channelId);
     const hasRawEndpoints = raw.endpoints !== undefined && (!isObject(raw.endpoints) || Object.keys(raw.endpoints).length > 0);
     const endpoints = hasRawEndpoints
-      ? endpointsOf(this.#module, raw.endpoints, { allowEmpty: true, allowLanHttp: true })
-      : (saved?.endpoints ?? (raw.endpoints !== undefined ? endpointsOf(this.#module, raw.endpoints, { allowEmpty: true, allowLanHttp: true }) : undefined));
+      ? endpointsOf(this.#module, raw.endpoints, { allowEmpty: true })
+      : (saved?.endpoints ?? (raw.endpoints !== undefined ? endpointsOf(this.#module, raw.endpoints, { allowEmpty: true }) : undefined));
     if (!endpoints) throw bad('endpoints or channelId is required');
     const key = keyOf(raw) ?? (saved ? this.#key(saved) : undefined);
     if (!key) throw bad('listing models needs the key');
@@ -558,7 +558,7 @@ export class ModelChannels {
     let baseUrl;
     if (raw.baseUrl !== undefined) {
       if (typeof raw.baseUrl !== 'string' || raw.baseUrl.length > 2048) throw bad('baseUrl must be a string');
-      baseUrl = raw.baseUrl.trim() ? checkedUrl(this.#module, raw.baseUrl, { allowLanHttp: true }).replace(/\/$/, '') : '';
+      baseUrl = raw.baseUrl.trim() ? checkedUrl(this.#module, raw.baseUrl).replace(/\/$/, '') : '';
     } else if (saved && saved.endpoints[protocol] !== undefined) {
       baseUrl = saved.endpoints[protocol];
     } else {
@@ -659,6 +659,8 @@ export class ModelChannels {
     for (const fbId of channel.fallbackIds ?? []) {
       const fb = channels.find(ch => ch.id === fbId);
       if (!fb || fb.id === channel.id) continue;
+      // A Direct channel used as a fallback must also satisfy gateway URL policy.
+      if (!Object.values(fb.endpoints).every(gatewayAllowsUrl)) continue;
       const fbKey = this.#key(fb);
       if (!fbKey) continue;
       fallbacks.push({ channel: this.#normalizeForGateway(fb), token: fbKey });

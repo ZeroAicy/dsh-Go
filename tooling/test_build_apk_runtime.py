@@ -29,6 +29,9 @@ class BuildApkRuntimeTest(unittest.TestCase):
         for name in ("build-apk.sh", "build_number.py", "check_runtime_bundle.py"):
             shutil.copy2(ROOT / "tooling" / name, self.root / "tooling" / name)
         (self.root / "app/pubspec.yaml").write_text("version: 1.0.0+1\n")
+        self.bridge = self.root / "runtime/bridge/dsh-go-bridge"
+        (self.bridge / "lib/agents").mkdir(parents=True)
+        (self.bridge / "lib/agents/commands.js").write_text("export const commands = {};\n")
         # Stand-in for runtime/tawcroot/build.py: TAWCROOT_EXIT decides whether it "builds".
         tawcroot = self.root / "runtime/tawcroot"
         tawcroot.mkdir(parents=True)
@@ -166,7 +169,10 @@ apk.write_bytes(b'fake APK: shell flow only')
             payload = f"fixture {abi} {name}".encode()
             (jni / name).write_bytes(payload)
             records[name] = {"bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
-        data = {"schema": schema, "abi": abi, "jniLibs": records}
+        data = {"schema": schema, "abi": abi, "jniLibs": records, "dshGoBridge": {"sources": {
+            path.relative_to(self.bridge).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in self.bridge.rglob("*") if path.is_file()
+        }}}
         archives = {}
         for kind in (("rootfs",) if schema == 1 else ("base", "engine")):
             payload = f"fixture {abi} {kind} archive".encode()
@@ -229,6 +235,29 @@ apk.write_bytes(b'fake APK: shell flow only')
                 name = data["rootfs"] if schema == 1 else data["layers"][kind]["asset"]
                 (path.parent / name).unlink()
                 self.assert_blocked(self.run_script(), name)
+
+    def test_stale_bridge_blocks_packaging_even_when_archives_are_valid(self):
+        self.make_bundle("arm64", 1)
+        source = self.bridge / "lib/agents/commands.js"
+        source.write_text("export const commands = { 'session-manage': true };\n")
+        self.assert_blocked(self.run_script(), "stale bridge sources")
+        self.make_bundle("arm64", 1)
+        self.assertEqual(self.run_script().returncode, 0)
+        source.unlink()
+        self.assert_blocked(self.run_script(), "stale bridge sources")
+
+    def test_legacy_bundle_without_source_inventory_requires_rebuild(self):
+        path, data = self.make_bundle("arm64", 2)
+        del data["dshGoBridge"]
+        path.write_text(json.dumps(data))
+        self.assert_blocked(self.run_script(), "stale bridge sources")
+
+    def test_local_installed_dependencies_do_not_invalidate_runtime_sources(self):
+        self.make_bundle("arm64", 2)
+        dependency = self.bridge / "node_modules/fixture/package.json"
+        dependency.parent.mkdir(parents=True)
+        dependency.write_text('{}')
+        self.assertEqual(self.run_script().returncode, 0)
 
     def test_each_required_jni_file_is_required(self):
         for name in JNI:

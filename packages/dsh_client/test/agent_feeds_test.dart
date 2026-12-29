@@ -142,18 +142,21 @@ void main() {
     host.tell({
       'type': 'host.state',
       'instanceId': 'i1',
+      'codexReplies': 70,
       'activeTurn': {'turn': 1, 'turnToken': 4},
     });
     final channel = host.channel(), pushed = <AgentChannelPush>[];
     channel.pushes.listen(pushed.add);
     final attachment = await channel.attach(key);
     expect(attachment.session.turn, (instanceId: 'i1', turnToken: 4));
+    expect(attachment.session.codexReplies, 70);
     expect(attachment.events, hasLength(1));
     await settle();
-    host.tell({'type': 'host.state', 'instanceId': 'i1', 'activeTurn': null});
+    host.tell({'type': 'host.state', 'instanceId': 'i1', 'activeTurn': null, 'codexReplies': 0});
     host.tell({'type': 'host.closed', 'reason': 'ended'});
     await settle();
     expect((pushed.whereType<AgentEventsPush>().last).turn, isNull);
+    expect(pushed.whereType<AgentEventsPush>().last.codexReplies, 0);
     expect((pushed.last as AgentClosedPush).reason, 'ended');
   });
 
@@ -183,6 +186,7 @@ void main() {
     final host = _Host()
       ..attachFields = {
         'instanceId': 'i-trimmed',
+        'codexReplies': 7,
         'activeTurn': {'turn': 2, 'turnToken': 9},
       }
       ..say('mid-turn');
@@ -197,5 +201,6 @@ void main() {
     await settle();
     expect(pushed, hasLength(1));
     expect(pushed.single.turn, (instanceId: 'i-trimmed', turnToken: 9));
+    expect(pushed.single.codexReplies, 7);
   });
 }

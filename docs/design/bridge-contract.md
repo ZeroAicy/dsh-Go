@@ -162,9 +162,17 @@ follow 断开只结束这个观察者，终端继续存在；新的 attachmentId
 
 ## 外部 Agent 资源设置
 
-owner 通过 WS 命令或 Remote `agentBackends/call` 发送 `{op:'settings'}`，返回 `{idleMinutes, maxLive, phone}`。写入时可带 `idleMinutes`（0、5、10、30、60）和 / 或 `maxLive`（1–8 的整数）；省略的字段保留，非法值返回 `bad-request`，不会部分写入另一字段。设置操作不检测后端，也不起 agent。
+owner 通过 WS 命令或 Remote `agentBackends/call` 发送 `{op:'settings'}`，返回 `{idleMinutes, maxLive, phone, scanWsl?, codexCompaction}`。可写字段为 `idleMinutes`（0、5、10、30、60）、`maxLive`（1–16 的整数）、`scanWsl`（布尔值）和 `codexCompaction`。省略的字段保留，非法值返回 `bad-request`，整次写入取消。设置操作不检测后端，也不启动新会话。
 
-两个数值保存在该 host 数据目录的 `session-settings.json`，串行合并部分更新并在文件替换成功后生效；保存失败返回错误且保留旧策略。`phone` 由当前宿主启动标记计算，不写入配置。没有保存值时，手机默认 10 分钟 / 2 个会话，电脑默认 30 分钟 / 4 个会话。
+设置保存在主机数据目录的 `session-settings.json`，串行合并部分更新，文件替换成功后生效。保存失败保留旧策略。`phone` 由当前宿主启动标记计算，不写入配置。没有保存值时，手机默认 10 分钟 / 2 个会话，电脑默认 30 分钟 / 4 个会话。
+
+`codexCompaction` 缺省为 `{enabled:true, compactAt:90, stopAt:95, forceStop:false, autoResume:false, tokenLimit:null}`。次数开关 `enabled`、强制停止 `forceStop` 和自动续跑 `autoResume` 为布尔值。两个回复阈值为正的安全整数且 `compactAt < stopAt`。次数策略保存后立即生效。默认达到 `compactAt` 后空闲时压缩。开启次数压缩和强制停止后，达到 `stopAt` 会按当前实例和回合请求停止，等确认和回合结束后压缩，需手动继续。
+
+开启次数压缩和自动续跑后，`compactAt` 同时作为停止阈值，优先于 `forceStop`。主机自动停止运行中的回合，收到停止确认及对应回合的 `interrupted` 后才安排续跑。自动压缩成功替换主会话上下文后，主机在空闲且无活动回合时通过 `followup` 提交一次“继续”。若压缩开启了独立回合，还须等该回合正常结束；仅收到压缩成功通知时不要求额外的回合事件。用户手动停止、已有待发输入、关闭续跑或会话、压缩失败时不续跑。不会重发原输入或重试未确认的续跑请求。关闭次数压缩后已发出的操作继续结算，计数和手动 `/compact` 保持可用。
+
+`tokenLimit` 独立于次数开关。正的安全整数在新建或重新打开会话时传给 Codex 的 `model_auto_compact_token_limit`，`null` 清除覆盖并沿用 Codex 配置。旧配置缺少新增字段时使用默认值，旧客户端写入时省略的新增字段保留现值。旧主机不返回 `autoResume` 时客户端提示更新主机，写入未得到相同配置的回执时不视为成功。
+
+支持压缩的 Codex 会话在 `live` 列表、附着快照、`events` 帧与 `host.state` 中返回可选的 `codexReplies`。该值是自上次成功替换上下文后的累计模型回复数，含子代理用量增长，客户端直接替换显示值。字段缺失表示主机没有报告，0 表示尚未收到回复或已清零。压缩失败保留计数，可用 `/compact` 重试。
 
 新开会话在容量检查前加载保存的设置；调低 `maxLive` 不直接终止已有忙会话，后续打开仍按现有容量与空闲淘汰规则处理。非零空闲阈值用于既有每 60 秒一次的回收扫描；有观察者、运行中或等待动作的会话不因此被回收。
 
@@ -305,7 +313,15 @@ Claude Code 和 Codex 可以不登录账号，改用 API Key（官方，或兼�
 
 `acp:agy` 在旧 `api-keys` op 下只用 `name/key`，忽略 `baseUrl/model`。它的 `backends/acp-agy/api-keys.json`（新文件 0600）仅存 `active` 与 `{id,name,tokenRef}`，不使用中转渠道或模型配置；Key 同样存 DSH 凭据库，引用前缀为 `CHANNEL_DSH_GO_ACP_AGY_`。新 ACP 会话和目录查询进程在启动时通过动态 `spec.env` Proxy 读取所选 Key，注入 `GEMINI_API_KEY`（模型渠道自定义地址或网关模式下同时注入 `GOOGLE_GEMINI_BASE_URL`）；已有进程保持启动环境。无 active 时保留父进程的 `GEMINI_API_KEY`，所以解除覆盖不等于强制账号登录；已选凭据不可用时拒绝启动；解除覆盖或删掉当前 Key 时同步清理 `backends/acp-agy/agy-auth.json` 中 `methodId === 'gemini-api-key'` 的残态，避免回退官方 OAuth 触发 `agy-key-missing`。
 
-Key 只上行一次：回执、后端列表和日志都只有末四位 `keyTail`。后端列表的 `claude` / `codex` / `acp:agy` 行在有当前 Key 时带 `apiKey:{id,name}`，所有后端行同时带 `activeChannel:{id,name,transport,protocol,host}|null` 与独立探测的本地 `oauth:'ok'|'missing'|'unknown'`，列表不读凭据库。Claude/Codex 直连地址按适配器规则校验（https，仅 localhost 可 http；不带账号、查询、片段或像 Key 的路径段），不合格报 `api-key-url-invalid`；Key 须为可打印 ASCII，否则 `api-key-invalid`；写不进去报 `api-key-store-failed`；没有该 Key 报 `unknown-api-key`；其他后端报 `unsupported`。
+Key 只上行一次：回执、后端列表和日志都只有末四位 `keyTail`。后端列表的 `claude` / `codex` / `acp:agy` 行在有当前 Key 时带 `apiKey:{id,name}`，所有后端行同时带 `activeChannel:{id,name,transport,protocol,host}|null` 与独立探测的本地 `oauth:'ok'|'missing'|'unknown'`，列表不读凭据库。Claude/Codex 直连地址按适配器规则校验（HTTP 或 HTTPS；不带账号、查询、片段或像 Key 的路径段），不合格报 `api-key-url-invalid`；Key 须为可打印 ASCII，否则 `api-key-invalid`；写不进去报 `api-key-store-failed`；没有该 Key 报 `unknown-api-key`；其他后端报 `unsupported`。
+
+Codex 的历史目录由主机和 `CODEX_HOME` 等环境决定，不按 Key 分组。换 Key 不会热切换运行中的进程。结束旧会话进程再恢复时，若新旧双方均为托管渠道，主机用 `thread/read` 读取原 `dshtui-*` provider 标识，只在该线程的恢复配置中将它指向当前渠道的地址、协议和凭据环境变量名，不读取旧 Key，不重写历史。下一次发送会把上下文交给当前渠道。非托管 provider 和无活动渠道的原生登录不做映射。恢复被拒绝不等于会话丢失：`codex-resume-failed` 保留原因，`session-busy` 表示仍有写入者，明确找不到线程才返回 `not-found`。重试只恢复原线程，不重发消息。
+
+## 外部 Agent 会话管理
+
+owner 通过 Agent channel 或 `agentBackends/call` 发送 `{op:"session-manage",backend:"codex",sessionId,action}`。`action:"rename"` 要求非空 `title`，已运行的走会话能力，其余调用 `thread/name/set`。`action:"delete"` 要求用户明确确认后带 `confirmed:true`，主机拒绝忙碌会话，关闭空闲实例后调用原生 `thread/delete`。不是归档，不回退到 `thread/archive` 或本地隐藏。
+
+成功返回 `{sessionId,action}`，匹配后才更新本机各文件夹的列表和当前对话。无确认返回 `bad-request`，占用返回 `session-busy`，旧主机或旧 Codex 返回 `unknown-op` / `unsupported`，其他后端失败返回 `session-rename-failed` / `session-delete-failed`；失败不清理历史。
 
 ## pi 主机登录与兼容端点
 
@@ -403,6 +419,8 @@ models.json 里写成：
 
 - `C = {id,name,endpoints:{anthropic?,openai?,responses?,gemini?},models:[string],keyTail,piProvider?,dsh?,note?,modelSlots?,authHeader?,headers?,extraEnv?,transport?,fallbackIds?,hasKey?,fits:[backend],uses:[backend]}`（空/默认可选字段在视图中省略以兼容旧客户端；缺 Key 时显式带 `hasKey:false`）。
 - `T = {backend,label,installed,mode:'one'|'many',active:id|null,account,oauth:'ok'|'missing'|'unknown',oauthDetail?,nativeProtocol,gatewayActive,liveCount}`，覆盖当前已注册的全部内置后端与自定义 `acp:custom-*`。`oauth` 独立只读探测各 CLI 本地凭据文件（`claude`/`codex`/`acp:pi`/`acp:gemini`/`acp:qwen`/`acp:opencode`；`acp:agy` 缺缓存态时为 `unknown`），不因第三方渠道激活而被屏蔽。列出渠道不启动任何 Agent 或网关。
+
+直连支持 HTTP 和 HTTPS。HTTP 会明文传输密钥和请求内容，建议只在可信局域网内使用。网关模式仅允许本机或局域网使用 HTTP，故障转移时跳过含公网 HTTP 地址的渠道。
 
 `fits`（哪些 Agent 能用）由 `transport` 与协议决定：
 - `transport:'gateway'`：只要渠道含至少一个端点，全部单路由后端及自定义 ACP 均可跨协议接入本地回环网关（`http://127.0.0.1:<port>/gw/<slug>` + 回环令牌）；`acp:pi` 还需至少一个模型 id（`models` 或 `modelSlots.default`）。

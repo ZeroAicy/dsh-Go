@@ -133,8 +133,14 @@ final class ArtifactSubject extends ShareSubject {
 }
 
 /// Opens the share panel for [subject], at [scope] (default: the reply when
-/// there is one, otherwise the whole conversation).
-Future<void> showSharePanel(BuildContext context, ShareSubject subject, {ShareScope? scope}) {
+/// there is one, otherwise the whole conversation). [initialFileFormat]
+/// opens the file page directly for an export command.
+Future<void> showSharePanel(
+  BuildContext context,
+  ShareSubject subject, {
+  ShareScope? scope,
+  ConversationFormat? initialFileFormat,
+}) {
   Feel.tick();
   final replay = switch (subject) {
     ConversationSubject(:final replay?) => replay.container,
@@ -145,7 +151,7 @@ Future<void> showSharePanel(BuildContext context, ShareSubject subject, {ShareSc
     dismissal: SheetDismissal.drag,
     heightFactor: 0.92,
     builder: (_) {
-      final panel = SharePanel(subject: subject, scope: scope);
+      final panel = SharePanel(subject: subject, scope: scope, initialFileFormat: initialFileFormat);
       return replay == null ? panel : UncontrolledProviderScope(container: replay, child: panel);
     },
   );
@@ -153,10 +159,11 @@ Future<void> showSharePanel(BuildContext context, ShareSubject subject, {ShareSc
 
 /// The panel: its model, then its own page stack starting at the first page.
 class SharePanel extends ConsumerStatefulWidget {
-  const SharePanel({super.key, required this.subject, this.scope, this.clock, this.loadImage});
+  const SharePanel({super.key, required this.subject, this.scope, this.initialFileFormat, this.clock, this.loadImage});
 
   final ShareSubject subject;
   final ShareScope? scope;
+  final ConversationFormat? initialFileFormat;
 
   /// Export time (tests).
   final DateTime Function()? clock;
@@ -188,6 +195,7 @@ class _SharePanelState extends ConsumerState<SharePanel> {
       // arrives through it.
       _chat = ref.listenManual(chatProvider(sessionId), (_, _) => _model.chatChanged());
     }
+    if (widget.initialFileFormat case final format?) _model.format = format;
     _model.start();
   }
 
@@ -201,7 +209,9 @@ class _SharePanelState extends ConsumerState<SharePanel> {
   @override
   Widget build(BuildContext context) => SharePanelScope(
     model: _model,
-    child: SheetNavigator(root: (_) => const SharePanelHome()),
+    child: SheetNavigator(
+      root: (_) => widget.initialFileFormat == null ? const SharePanelHome() : const ShareFilePage(),
+    ),
   );
 }
 

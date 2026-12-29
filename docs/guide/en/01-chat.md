@@ -61,7 +61,7 @@ If the host lacks the plugin, **Create** offers **Install on this host**. Config
 Type `/` in the composer for commands, or `@` to reference a file or another chat. Common commands:
 
 - `/compact`: compact earlier turns to free up context.
-- `/export`: export this chat's full history as a ZIP to share or save to Downloads.
+- `/export` in a DSH chat creates a ZIP of the full log to share or save to Downloads. In Codex, send `/export` on its own to export the loaded messages locally. Markdown is selected by default. Choose **Save** or **Share**. The command stays on your device.
 - `/plan`: enter or leave Plan mode.
 - `/goal`: set or view the goal for a long-running task.
 - `/permission`: switch the permission preset.

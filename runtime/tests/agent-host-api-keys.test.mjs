@@ -156,7 +156,7 @@ test('a change re-detects the backend; a plain list uses the cached detection', 
 test('input is checked at the edge: URLs as the adapters accept them, printable keys, known backends and ids', async t => {
   const f = fixture(t);
   const save = (fields, backend = 'claude') => f.run({ op: 'api-key-save', backend, name: 'Relay', baseUrl: 'https://relay.example.com', key: KEY, ...fields });
-  for (const baseUrl of ['http://relay.example.com', 'https://relay.example.com/?k=1', 'https://user:pw@relay.example.com', 'https://relay.example.com/sk-abcdefghijklmnop']) {
+  for (const baseUrl of ['ftp://relay.example.com', 'http://user:pw@model.local', 'http://model.local/?k=1', 'http://model.local/#frag', 'http://model.local/sk-abcdefghijklmnop', 'https://relay.example.com/?k=1', 'https://user:pw@relay.example.com', 'https://relay.example.com/sk-abcdefghijklmnop']) {
     assert.equal((await save({ baseUrl })).error.code, 'api-key-url-invalid', baseUrl);
   }
   assert.equal((await save({ baseUrl: 'http://localhost:8080' })).ok, true);

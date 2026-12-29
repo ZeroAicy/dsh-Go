@@ -137,15 +137,27 @@ class AgentQueuedSlot extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final queued = view.transcript.queued;
+    void resend(AgentQueued item) {
+      Feel.tick();
+      unawaited(ref.read(agentChatProvider.notifier).send(item.text, steer: item.placement == 'steer'));
+    }
+
     return _QueuedSlot(
       child: queued.isEmpty
           ? null
-          : _QueuedList(
-              items: queued,
-              onResend: (item) {
-                Feel.tick();
-                unawaited(ref.read(agentChatProvider.notifier).send(item.text, steer: item.placement == 'steer'));
-              },
+          : Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              spacing: 6,
+              children: [
+                for (final item in queued)
+                  _QueuedRow(
+                    key: ValueKey(item.id),
+                    item: item,
+                    emphasize: view.backendId == 'codex',
+                    onResend: item.dropped ? () => resend(item) : null,
+                  ),
+              ],
             ),
     );
   }
@@ -512,33 +524,15 @@ class _QueuedSlotState extends State<_QueuedSlot> {
   }
 }
 
-class _QueuedList extends StatelessWidget {
-  const _QueuedList({required this.items, required this.onResend});
-
-  final List<AgentQueued> items;
-  final ValueChanged<AgentQueued> onResend;
-
-  @override
-  Widget build(BuildContext context) => Column(
-    mainAxisSize: MainAxisSize.min,
-    crossAxisAlignment: CrossAxisAlignment.end,
-    children: [
-      for (final (index, item) in items.indexed) ...[
-        if (index > 0) const SizedBox(height: 6),
-        _QueuedRow(key: ValueKey(item.id), item: item, onResend: item.dropped ? () => onResend(item) : null),
-      ],
-    ],
-  );
-}
-
 /// A message waiting for the turn, as the chat's not-yet-echoed bubble: the
 /// user's bubble faded, two lines at most, and under it 「插话 · 下一步生效」
 /// or 「排队中 · 本轮结束后发送」; one the backend let go reads 「未送达」 with
 /// 「重发」.
 class _QueuedRow extends StatelessWidget {
-  const _QueuedRow({super.key, required this.item, this.onResend});
+  const _QueuedRow({super.key, required this.item, required this.emphasize, this.onResend});
 
   final AgentQueued item;
+  final bool emphasize;
   final VoidCallback? onResend;
 
   @override
@@ -547,12 +541,13 @@ class _QueuedRow extends StatelessWidget {
     final theme = Theme.of(context);
     final surfaces = DshSurfaces.of(context);
     final themeStyle = DshThemeStyle.of(context);
-    final muted = DshColors.of(context).textTertiary;
-    final (icon, label) = item.dropped
-        ? (AppIcons.error, l10n.agentControlQueuedDropped)
+    final (icon, label, accent) = item.dropped
+        ? (AppIcons.error, l10n.agentControlQueuedDropped, theme.colorScheme.error)
         : item.placement == 'steer'
-        ? (AppIcons.steer, l10n.chatSteerNextStep)
-        : (AppIcons.queued, l10n.chatQueuedAfterTurn);
+        ? (AppIcons.steer, l10n.chatSteerNextStep, theme.colorScheme.primary)
+        : (AppIcons.queued, l10n.chatQueuedAfterTurn, theme.colorScheme.onSurfaceVariant);
+    final color = emphasize ? accent : DshColors.of(context).textTertiary;
+    final style = emphasize ? theme.textTheme.labelMedium : theme.textTheme.labelSmall;
     final onResend = this.onResend;
     return FractionallySizedBox(
       widthFactor: 0.82,
@@ -583,10 +578,13 @@ class _QueuedRow extends StatelessWidget {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(icon, size: 12, color: muted),
+                Icon(icon, size: emphasize ? 16 : 12, color: color),
                 const SizedBox(width: 4),
                 Flexible(
-                  child: Text(label, style: theme.textTheme.labelSmall?.copyWith(color: muted)),
+                  child: Semantics(
+                    liveRegion: emphasize,
+                    child: Text(label, style: style?.copyWith(color: color)),
+                  ),
                 ),
                 if (onResend != null)
                   TextButton(

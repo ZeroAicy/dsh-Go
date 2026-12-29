@@ -1805,7 +1805,8 @@ class L10nKo extends L10n {
   String get agentApiKeyCustomCodexHint => 'OpenAI Responses API 호환 엔드포인트';
 
   @override
-  String get agentApiKeyUrlInvalid => '주소는 https://로 시작해야 하며, 계정 정보·쿼리 매개변수·키는 포함할 수 없어요';
+  String get agentApiKeyUrlInvalid =>
+      'http:// 또는 https://로 시작하고 계정 정보, 쿼리 매개변수, 프래그먼트, 키가 없는 주소를 입력하세요. 게이트웨이 모드에서는 localhost와 LAN에서만 HTTP를 사용할 수 있어요.';
 
   @override
   String get agentApiKeyMissing => 'API 키를 입력해 주세요';
@@ -1834,6 +1835,10 @@ class L10nKo extends L10n {
   String agentApiKeySaveFailed(String reason) {
     return '저장하지 못했어요: $reason';
   }
+
+  @override
+  String get agentHistoryHostOutdated =>
+      '호스트의 세션 관리 기능이 업데이트되지 않았어요. Android에서는 런타임을 먼저 다시 빌드한 다음 APK를 빌드·설치하고 엔진을 재시작하세요. 컴퓨터에서는 호스트 프로그램을 업데이트하고 재시작하세요.';
 
   @override
   String get agentBackendGroup => '에이전트 엔진';
@@ -2212,7 +2217,19 @@ class L10nKo extends L10n {
   String get agentSettingsChannels => '모델 채널';
 
   @override
-  String get agentOpenGone => '이 세션이 호스트에 더 이상 없어요. 새 채팅을 시작해 주세요';
+  String get agentOpenGone => '세션을 찾을 수 없어요. 호스트와 기록 폴더를 확인해 주세요.';
+
+  @override
+  String get agentCodexProviderMissing => '기존 모델 제공업체를 사용할 수 없어요. Codex 채널을 확인하거나 호스트를 업데이트한 후 다시 시도하세요.';
+
+  @override
+  String get agentHistoryBusy => '사용 중인 세션이에요. 작업이 끝날 때까지 기다리거나 다른 프로세스를 닫은 후 다시 시도하세요.';
+
+  @override
+  String get agentHistoryUnsupported => '현재 호스트 또는 Codex 버전에서 지원하지 않는 작업이에요. 업데이트 후 다시 시도하세요.';
+
+  @override
+  String get agentHistoryDeleteBody => '호스트에서 이 Codex 세션과 기록을 영구 삭제할까요? 되돌릴 수 없어요. 작업 공간 파일은 삭제되지 않아요.';
 
   @override
   String get agentSessionEnded => '이 세션이 호스트에서 중지됐어요. 메시지를 보내면 이어서 계속할 수 있어요';
@@ -3520,6 +3537,34 @@ class L10nKo extends L10n {
     String _temp0 = intl.Intl.pluralLogic(count, locale: localeName, other: '키 $count개를 저장했어요');
     return '$_temp0';
   }
+
+  @override
+  String get agentCodexAutoCompact => '응답 수로 자동 압축';
+
+  @override
+  String get agentCodexForceStop => '중지 기준에 도달하면 강제 중지';
+
+  @override
+  String get agentCodexTokenLimit => '기본 압축 한도(토큰)';
+
+  @override
+  String get agentCodexCompactAt => '압축 대기 응답 수';
+
+  @override
+  String get agentCodexStopAt => '강제 중지 응답 수';
+
+  @override
+  String get agentCodexReplies => '현재 채팅 응답 수';
+
+  @override
+  String get agentCodexThresholdError => '양의 정수를 입력하세요. 중지 기준은 압축 기준보다 커야 합니다.';
+
+  @override
+  String get agentCodexAutoResume => '응답 수에 따라 압축 후 자동 재개';
+
+  @override
+  String get agentCodexCompactionHint =>
+      '하위 에이전트 응답도 포함합니다. 기본적으로 턴 종료 후 압축합니다. 자동 재개는 기준에 도달하면 턴을 중단하고 압축 성공 후 새 턴에 계속 요청을 보냅니다. 강제 중지만 하면 직접 재개해야 합니다. 별도 토큰 한도는 세션을 열 때 적용되며 비워 두면 Codex 설정을 사용합니다.';
 
   @override
   String get agentSettingsDefaults => '새 채팅 기본값';

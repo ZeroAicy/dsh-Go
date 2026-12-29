@@ -1884,7 +1884,8 @@ class L10nEn extends L10n {
   String get agentApiKeyCustomCodexHint => 'An endpoint that speaks the OpenAI Responses API';
 
   @override
-  String get agentApiKeyUrlInvalid => 'Use an https:// address without credentials, a query or a key in it';
+  String get agentApiKeyUrlInvalid =>
+      'Use http:// or https:// without credentials, query parameters, fragments or API keys. In gateway mode, HTTP is limited to localhost and LAN addresses.';
 
   @override
   String get agentApiKeyMissing => 'Enter the API key';
@@ -1913,6 +1914,10 @@ class L10nEn extends L10n {
   String agentApiKeySaveFailed(String reason) {
     return 'Couldn\'t save: $reason';
   }
+
+  @override
+  String get agentHistoryHostOutdated =>
+      'The host session-management interface is outdated. On Android, rebuild the runtime before building and installing the APK, then restart the engine. On a computer, update and restart the host program.';
 
   @override
   String get agentBackendGroup => 'Agent engine';
@@ -2294,7 +2299,21 @@ class L10nEn extends L10n {
   String get agentSettingsChannels => 'Model channels';
 
   @override
-  String get agentOpenGone => 'The host no longer has this session; start a new chat';
+  String get agentOpenGone => 'Session not found. Check the host and its history directory.';
+
+  @override
+  String get agentCodexProviderMissing =>
+      'The original model provider is unavailable. Check your Codex channel or update the host and retry.';
+
+  @override
+  String get agentHistoryBusy => 'Session in use. Wait for the task to finish or close the other process and retry.';
+
+  @override
+  String get agentHistoryUnsupported => 'This host or Codex version does not support this action. Update and retry.';
+
+  @override
+  String get agentHistoryDeleteBody =>
+      'Permanently delete this Codex session and its history from the host? This cannot be undone. Workspace files will not be deleted.';
 
   @override
   String get agentSessionEnded => 'This session has stopped on the host; your next message picks it up again';
@@ -3633,6 +3652,35 @@ class L10nEn extends L10n {
     String _temp0 = intl.Intl.pluralLogic(count, locale: localeName, other: '$count keys saved', one: '1 key saved');
     return '$_temp0';
   }
+
+  @override
+  String get agentCodexAutoCompact => 'Auto-compact by reply count';
+
+  @override
+  String get agentCodexForceStop => 'Force stop at the stop threshold';
+
+  @override
+  String get agentCodexTokenLimit => 'Native compaction limit (tokens)';
+
+  @override
+  String get agentCodexCompactAt => 'Replies before compaction';
+
+  @override
+  String get agentCodexStopAt => 'Replies before forced stop';
+
+  @override
+  String get agentCodexReplies => 'Replies in this chat';
+
+  @override
+  String get agentCodexThresholdError =>
+      'Use positive integers. The stop threshold must be higher than the compaction threshold.';
+
+  @override
+  String get agentCodexAutoResume => 'Compact and resume at the reply limit';
+
+  @override
+  String get agentCodexCompactionHint =>
+      'Replies include subagents. By default compaction waits for the turn to finish. Auto-resume interrupts at the reply limit and sends “Continue” in a new turn after successful compaction. Forced stops alone require manual resumption. The independent native token limit applies on opening or reopening a session. Leave blank for Codex settings.';
 
   @override
   String get agentSettingsDefaults => 'New chat defaults';

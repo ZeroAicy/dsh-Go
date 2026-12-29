@@ -18,7 +18,7 @@
   "agentApiKeyCustom": "カスタム",
   "agentApiKeyCustomClaudeHint": "Anthropic API 互換のエンドポイント URL",
   "agentApiKeyCustomCodexHint": "OpenAI Responses API 互換のエンドポイント URL",
-  "agentApiKeyUrlInvalid": "https:// で始まり、認証情報・クエリ・キーを含まないアドレスを入力してください",
+  "agentApiKeyUrlInvalid": "http:// または https:// で始まり、認証情報・クエリ・フラグメント・キーを含まないアドレスを入力してください。ゲートウェイモードで HTTP を使えるのは localhost と LAN のみです。",
   "agentApiKeyMissing": "APIキーを入力してください",
   "agentApiKeyInvalid": "キーにスペースや非ASCII文字は含められません",
   "agentApiKeyStaysOnHost": "ホストにのみ保存され、保存後は再表示されません",

@@ -43,6 +43,7 @@ import { attachCustomAcpEnv, attachPresetAcpChannel, channelHomeSlug, cleanChann
 import { detectOAuth, nativeProtocolOf } from './oauth-detect.js';
 import { Asks, permissionOf } from './asks.js';
 import { AgentError } from './errors.js';
+import { CodexCompaction } from './codex-compaction.js';
 import { createHandoff } from './handoff.js';
 import { decodeImages, imageLimits, StagedImages } from './image-input.js';
 import { AgentLogin } from './login.js';
@@ -1343,9 +1344,19 @@ export class AgentHub {
     let session;
     try {
       const host = this.#host(backendId, cwd, locale, servers, { envSnapshot });
+      if (backendId === 'codex') host.codexTokenLimit = this.#settings.codexCompaction.tokenLimit;
       session = ephemeralPrefs ? await backend.open(target, host, { prefs: ephemeralPrefs }) : await backend.open(target, host);
     }
-    catch (error) { endLeases(); throw error; }
+    catch (error) {
+      endLeases();
+      if (backendId === 'codex' && requestedKey && error.cause?.code === -32600) {
+        const cause = error.cause.message;
+        if (/already has an active writer/iu.test(cause)) throw new AgentError('session-busy', error.message);
+        const missing = /^(?:no rollout found for thread id|thread (?:not found|does not exist))/iu.test(cause);
+        throw new AgentError(missing ? 'not-found' : 'codex-resume-failed', cleanAgentDiagnostic(cause));
+      }
+      throw error;
+    }
     const key = `${backendId}/${session.ref.sessionId}`;
     if (this.#live.has(key)) {
       endLeases();
@@ -1375,6 +1386,17 @@ export class AgentHub {
     try {
       live.unsubscribe = session.subscribe(batch => (buffered ? buffered.push(batch) : this.#receive(live, batch)));
       history = await session.history();
+      if (backendId === 'codex' && session.capabilities?.compact) {
+        live.compaction = new CodexCompaction(live, {
+          locale, dataRoot: this.#dataRoot,
+          current: () => this.#live.get(key) === live && !this.#disposed,
+          cancel: target => this.#cancel(live, 'user', target),
+          resume: text => this.submit(key, { text, clientMessageId: randomUUID() }, 'followup'),
+          publish: events => this.#publish(live, events),
+        });
+        if (target.kind === 'resume') await live.compaction.restore(envSnapshot?.env);
+        live.compaction.configure(this.#settings.codexCompaction);
+      }
       if (backendId === 'acp:dsh' && target.kind === 'resume' &&
           !history.some(event => event.type === 'user.message' || event.type === 'assistant.message')) {
         const saved = await dshPreview(dshStoreHome(envSnapshot?.env.DSH_HOME), target.sessionId);
@@ -1396,7 +1418,7 @@ export class AgentHub {
     this.#trackPermissions(live, history);
     live.cost.accept(history);
     for (const event of this.#withContext(live, history)) this.#log(live, this.#relay(live, event));
-    this.#tellState(live, { instanceId: live.instanceId, activeTurn: live.activeTurn, cost: live.cost.snapshot() });
+    this.#tellState(live, this.#sessionState(live));
     live.feed.onLeft = () => { live.lastActive = Date.now(); this.#notifySlot(); if (this.#idleMs === 0) this.#reap(); };
     this.#live.set(key, live);
     this.#closedLogs.delete(key);
@@ -1406,6 +1428,7 @@ export class AgentHub {
       if (fresh.length) this.#receive(live, fresh);
     }
     buffered = null;
+    live.compaction?.check();
     this.#readContext(live);
     const savedMode = mode === undefined && target.kind === 'resume' ? await this.#sessionModes.get(key) : undefined;
     const targetMode = mode ?? savedMode;
@@ -1519,6 +1542,9 @@ export class AgentHub {
     this.#scanWsl = settings.scanWsl ?? true;
     this.#settingsSynced = true;
     if (this.#scanWsl !== prevScanWsl) this.#wslScanner.invalidate();
+    if (update?.codexCompaction !== undefined) {
+      for (const live of this.#live.values()) live.compaction?.configure(settings.codexCompaction);
+    }
     if (this.#idleMs === 0) this.#reap();
     return { ...settings, phone: this.#phone };
   }
@@ -1569,6 +1595,9 @@ export class AgentHub {
     }
     if (this.#live.get(live.key) !== live) return refuse('this session is no longer running on the host', staged);
     if (live.cancellation) return refuse('a cancellation is still unsettled for this session', staged);
+    const refusal = live.compaction?.refusal();
+    if (refusal) return refuse(refusal, staged);
+    live.compaction?.cancelResume();
     if (kindOf(live.backendId) === 'acp' && (placement === 'followup' || placement === 'steer')) {
       if (live.queue.length > 0 || live.session.status !== 'idle') {
         if (live.queue.length >= MAX_QUEUED) return refuse('too many messages are already waiting for this turn', staged);
@@ -1667,6 +1696,11 @@ export class AgentHub {
 
   cancel(key, cause = 'user', target) {
     const live = this.#require(key);
+    if (this.#targets(live, target)) live.compaction?.cancelResume();
+    return this.#cancel(live, cause, target);
+  }
+
+  #cancel(live, cause, target) {
     if (!target && (live.activeTurn || ['running', 'requires-action'].includes(live.session.status))) {
       throw new AgentError('cancel-target-required', 'cancel needs the instanceId and turnToken of the turn it stops');
     }
@@ -1840,6 +1874,8 @@ export class AgentHub {
   }
 
   async compact(key) {
+    const live = this.#require(key);
+    if (live.compaction) return live.compaction.compact();
     await this.#capability(key, 'compact', 'cannot compact').run();
   }
 
@@ -1881,6 +1917,49 @@ export class AgentHub {
   /** The new title comes back as a session.title event. */
   async rename(key, title) {
     await this.#capability(key, 'rename', 'cannot be renamed').rename(title);
+  }
+
+  manageSession({ backendId, sessionId, action, title }) {
+    const change = this.#opening.then(async () => {
+      if (backendId !== 'codex') throw new AgentError('unsupported', 'only Codex supports session management');
+      const { backends, module } = await this.#backends();
+      const catalog = backends.get(backendId)?.catalog;
+      await Promise.all(this.#closing);
+      if (this.#disposed) throw new AgentError('disposed', 'agent hub is closed');
+      const key = backendId + '/' + sessionId;
+      const live = this.#live.get(key);
+      try {
+        if (action === 'rename' && live) {
+          await this.rename(key, title);
+        } else if (action === 'rename' && catalog?.rename) {
+          await catalog.rename(sessionId, title);
+        } else if (action === 'delete' && catalog?.deletePermanently) {
+          if (live) {
+            const pending = logOf(live).findLast(event => event.type === 'pending.changed');
+            if (live.session.status !== 'idle' || live.activeTurn || live.cancellation || live.claiming || live.compaction?.reserved ||
+                this.#peers?.expects(key) || pending?.items.length || [...live.submissions.values()].some(entry => entry.receipt.state === 'received')) {
+              throw new AgentError('session-busy', 'the session is still working');
+            }
+            await this.close(key);
+          }
+          await catalog.deletePermanently(sessionId);
+          this.#closedLogs.delete(key);
+          this.#mcpKeys.delete(key);
+          module.fileCodexPrefs?.(this.#dataDir(backendId), this.#debug).forget(sessionId);
+        } else {
+          throw new AgentError('unsupported', 'this host cannot manage that session');
+        }
+      } catch (error) {
+        if (error instanceof AgentError) throw error;
+        const message = cleanAgentDiagnostic(String(error?.message ?? error));
+        if (error?.code === -32601) throw new AgentError('unsupported', message);
+        if (/active (writer|worker)/iu.test(message)) throw new AgentError('session-busy', message);
+        throw new AgentError('session-' + action + '-failed', message);
+      }
+      this.#catalogs.delete(backendId);
+    });
+    this.#opening = change.catch(() => {});
+    return change;
   }
 
   async stopTask(key, taskId) {
@@ -2011,13 +2090,20 @@ export class AgentHub {
     await loaded?.module.closeAllCodexHubs?.();
   }
 
+  #sessionState(live) {
+    return {
+      instanceId: live.instanceId,
+      activeTurn: live.activeTurn,
+      cost: live.cost.snapshot(),
+      ...(live.compaction && { codexReplies: live.compaction.count }),
+    };
+  }
+
   #describe(live) {
     return {
       backendId: live.backendId,
       sessionId: live.session.ref.sessionId,
-      instanceId: live.instanceId,
-      activeTurn: live.activeTurn,
-      cost: live.cost.snapshot(),
+      ...this.#sessionState(live),
       cwd: live.session.cwd,
       status: live.session.status,
       model: live.model,
@@ -2032,6 +2118,7 @@ export class AgentHub {
     const disposed = live.session.status === 'disposed' || batch.some(event => event.type === 'session.status' && event.status === 'disposed');
     if (batch.length === 0 && !disposed) return;
     this.#updateTurns(live, batch);
+    if (!disposed) live.compaction?.accept(batch);
     if (disposed) {
       // A terminated backend may never emit the cancelled turn's end.
       live.cancellation = undefined;
@@ -2219,6 +2306,7 @@ export class AgentHub {
   #retire(live, disposeBackend) {
     const closing = (async () => {
       if (disposeBackend) await this.#disposeSession(live.key, live.session);
+      if (live.compaction) await live.compaction.pending;
       await live.staged.dispose().catch(error => {
         this.#logger?.warn?.(`agents: image cleanup failed (${error?.code ?? error})`);
         this.#uncleaned.add(live.staged);
@@ -2236,8 +2324,9 @@ export class AgentHub {
     live.lastActive = Date.now();
     const events = batch.map(event => this.#relay(live, event));
     for (const event of events) this.#log(live, event);
-    const message = { op: 'events', key: live.key, instanceId: live.instanceId, activeTurn: live.activeTurn, cost: live.cost.snapshot(), events };
-    this.#tellState(live, message);
+    const state = this.#sessionState(live);
+    const message = { op: 'events', key: live.key, ...state, events };
+    this.#tellState(live, state);
     for (const client of live.clients) {
       if (this.#live.get(live.key) !== live) break;
       client(message);
@@ -2253,8 +2342,8 @@ export class AgentHub {
   }
 
   /** What clients get beside the events goes to feed readers as an entry of its own, when it changed or was trimmed out. */
-  #tellState(live, { instanceId, activeTurn, cost }) {
-    const state = { type: 'host.state', instanceId, activeTurn, cost }, text = JSON.stringify(state);
+  #tellState(live, snapshot) {
+    const state = { type: 'host.state', ...snapshot }, text = JSON.stringify(state);
     const pos = live.feed.keys.get('host.state')?.at(-1);
     if (text === live.state && pos !== undefined && live.feed.entries.has(pos)) return;
     live.state = text;
@@ -2642,12 +2731,12 @@ export class AgentHub {
 
   #idle(live) {
     // Input still waiting in the hub's queue or a freshly peer-opened session awaiting its wake is not idle.
-    return !live.claiming && !this.#peers?.expects(live.key) && live.clients.size === 0 && live.feed.readers.size === 0 && Date.now() >= live.awaited && live.queue.length === 0 && (live.session.status === 'idle' || live.session.status === 'disposed');
+    return !live.compaction?.reserved && !live.claiming && !this.#peers?.expects(live.key) && live.clients.size === 0 && live.feed.readers.size === 0 && Date.now() >= live.awaited && live.queue.length === 0 && (live.session.status === 'idle' || live.session.status === 'disposed');
   }
 
   /** Idle peer session passively waiting for replies; can be parked to disk and resumed when answers arrive. */
   #parkable(live) {
-    return !live.claiming && Boolean(this.#peers?.parkable?.(live.key)) && live.clients.size === 0 && live.feed.readers.size === 0 && Date.now() >= live.awaited && live.queue.length === 0 && live.session.status === 'idle';
+    return !live.compaction?.reserved && !live.claiming && Boolean(this.#peers?.parkable?.(live.key)) && live.clients.size === 0 && live.feed.readers.size === 0 && Date.now() >= live.awaited && live.queue.length === 0 && live.session.status === 'idle';
   }
 
   /** Whether another live session can still finish on its own to free a slot. */

@@ -11,6 +11,7 @@ import '../../state/settings_state.dart';
 import '../common/bleed.dart';
 import '../features/feature_format.dart' show formatWhen;
 import '../plugins/native/native_message_scope.dart';
+import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 import 'agent/agent_cards.dart';
 import 'agent/agent_images.dart';
@@ -370,13 +371,17 @@ class _AgentChatListState extends ConsumerState<AgentChatList> {
 
   Widget _row(ChatRow row) {
     final respond = widget.readOnly ? _noRespond : (widget.onRespond ?? _noRespond);
+    final codex = widget.backend == 'codex';
     return switch (row) {
       UserRow(:final item, :final key) => _sent(item, key),
       // The same bubble the agent echoes, its pictures from this phone until then.
       PendingRow(:final prompt) => UserBubble(
         text: prompt.text,
         attachments: prompt.attachments.isEmpty ? null : SentAttachments.pending(prompt.attachments),
+        pendingIcon: codex && prompt.mode == SendMode.steer ? AppIcons.steer : AppIcons.queued,
         pendingLabel: switch (prompt.mode) {
+          SendMode.steer when codex => '${context.l10n.chatSending} · ${context.l10n.chatSteer}',
+          SendMode.queue when codex => '${context.l10n.chatSending} · ${context.l10n.chatQueue}',
           SendMode.steer => context.l10n.agentSendSteer,
           SendMode.queue => context.l10n.agentQueued,
           _ => context.l10n.chatSending,
