@@ -1,0 +1,203 @@
+wahyuzero/uproot v0.3.4, MPL-2.0. Paths relative to the upstream archive root.
+Map the ARM64 program headers for AT_PHDR consumers. Keep the initial SP and
+[stack] on the same guest mapping after exec, as expected by Android Bionic.
+Keep the original /proc/self/fd descriptor for OpenJDK child launches.
+
+--- a/src/elf_loader.c
++++ b/src/elf_loader.c
+@@ -2011,6 +2011,7 @@
+ #undef PUSH_AUXV
+
+     vproc_set_guest_auxv(auxv_start, (size_t)((uintptr_t)tbl - (uintptr_t)auxv_start));
++    g_state.guest_startstack = sp;
+
+     *out_sp = (void *)sp;
+     return 0;
+--- a/src/link.ld
++++ b/src/link.ld
+@@ -15,7 +15,7 @@
+ ENTRY(_start)
+
+ PHDRS {
+-    text      PT_LOAD      FLAGS(5); /* PF_R | PF_X */
++    text      PT_LOAD FILEHDR PHDRS FLAGS(5);
+     ro        PT_LOAD      FLAGS(4); /* PF_R        */
+     data      PT_LOAD      FLAGS(6); /* PF_R | PF_W */
+     tramp     PT_LOAD      FLAGS(5); /* PF_R | PF_X */
+@@ -23,7 +23,7 @@
+ }
+
+ SECTIONS {
+-    . = 0x6e00000000;
++    . = 0x6e00000000 + SIZEOF_HEADERS;
+     .text : ALIGN(0x10000) {
+         *(.text._start)
+         *(.text .text.*)
+--- a/src/sigsys.c
++++ b/src/sigsys.c
+@@ -5141,7 +5141,7 @@
+ #define ULEXEC_SELF_MAP_END   ((uintptr_t)0x7000000000ULL)
+ #endif
+
+-static int u_parse_hex_uptr(const char *s, const char **out_end, uintptr_t *out_val) {
++int u_parse_hex_uptr(const char *s, const char **out_end, uintptr_t *out_val) {
+     uintptr_t v = 0;
+     int digits = 0;
+     while (*s != '\0') {
+--- a/src/ulexec.h
++++ b/src/ulexec.h
+@@ -264,6 +264,7 @@
+     uint64_t        nano_cpus;          /* nanocpus from _TDOCKER_NANO_CPUS (0 = unlimited) */
+     uint64_t        pids_limit;         /* max pids from _TDOCKER_PIDS_LIMIT (0 = unlimited) */
+     char            guest_exe_vpath[ULEXEC_MAX_PATH];
++    uintptr_t       guest_startstack;
+     char            guest_exe_uphl_vpath[ULEXEC_MAX_PATH];
+     char            guest_execfn_vpath[ULEXEC_MAX_PATH];
+     char            virt_hostname[ULEXEC_MAX_UTS];
+@@ -1552,6 +1553,7 @@
+ void  *u_memset(void *dst, int c, size_t n);
+ int    u_memcmp(const void *a, const void *b, size_t n);
+ char  *u_strcpy_safe(char *dst, size_t dst_sz, const char *src);
++int    u_parse_hex_uptr(const char *s, const char **out_end, uintptr_t *out_val);
+ int    u_parse_int(const char *s, int *out);
+ int    u_parse_u64(const char *s, uint64_t *out);
+ void   u_fmt_int(int val, char *buf, size_t buf_sz);
+--- a/src/vproc.c
++++ b/src/vproc.c
+@@ -51,6 +51,7 @@
+     VPROC_NONE = 0,
+     VPROC_SELF_CMDLINE,
+     VPROC_SELF_AUXV,
++    VPROC_SELF_STAT,
+     VPROC_SELF_MAPS,
+     VPROC_SELF_STATUS,
+     VPROC_SELF_CGROUP,
+@@ -1265,6 +1266,9 @@
+             if (u_strcmp(rest, "auxv") == 0) {
+                 return VPROC_SELF_AUXV;
+             }
++            if (u_strcmp(rest, "stat") == 0 && g_state.guest_startstack) {
++                return VPROC_SELF_STAT;
++            }
+             if (u_strcmp(rest, "maps") == 0) {
+                 return VPROC_SELF_MAPS;
+             }
+@@ -3252,7 +3256,6 @@
+                            char *vbuf, size_t vbuf_cap,
+                            const char *exe_vpath, const char *exe_uphl_vpath,
+                            int is_self) {
+-    (void)is_self;
+     size_t content_len = llen;
+     int has_nl = 0;
+     if (content_len > 0U && line[content_len - 1U] == '\n') {
+@@ -3274,6 +3277,21 @@
+     }
+     while (i < content_len && (line[i] == ' ' || line[i] == '\t')) {
+         i++;
++    }
++
++    /* In-place exec can leave the launcher stack mapped, or remove it entirely. */
++    if (is_self && g_state.guest_startstack) {
++        uintptr_t lo, hi;
++        const char *p;
++        int guest_stack = u_parse_hex_uptr(line, &p, &lo) == 0 && *p == '-' &&
++                          u_parse_hex_uptr(p + 1, NULL, &hi) == 0 &&
++                          lo <= g_state.guest_startstack && g_state.guest_startstack < hi;
++        if (guest_stack || (content_len - i == 7 && u_memcmp(line + i, "[stack]", 7) == 0)) {
++            outbuf_write(ob, line, i);
++            if (guest_stack) outbuf_write_str(ob, "[stack]");
++            if (has_nl) outbuf_write(ob, "\n", 1);
++            return;
++        }
+     }
+
+     if (i < content_len && line[i] == '/') {
+@@ -5965,11 +5983,53 @@
+     return vproc_reopen_memfd_with_flags(out_fd, flags);
+ }
+
++/* Bionic locates the main stack by looking up stat field 28 in self/maps.
++ * The kernel still reports the launcher's initial SP after in-place exec. */
++static long synth_self_stat(const char *vpath, int flags) {
++    const char *path = u_strncmp(vpath, "/proc/thread-self/", 18U) == 0
++                     ? "/proc/thread-self/stat" : "/proc/self/stat";
++    long fd = try_host_open(path, U_O_RDONLY | U_O_CLOEXEC);
++    if (fd < 0) return fd;
++    ulexec_scratch_t *sc = ulexec_acquire_scratch();
++    char *line = sc->path_a;
++    long n;
++    do {
++        n = raw_syscall(U_NR_read, fd, (long)line, sizeof(sc->path_a), 0, 0, 0);
++    } while (n == -U_EINTR);
++    raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
++    long result = n < 0 ? n : -U_EIO;
++    if (n <= 0 || line[n - 1] != '\n') goto done;
++
++    /* comm may contain spaces and closing parentheses. */
++    size_t start = (size_t)n;
++    while (start && line[start - 1] != ')') start--;
++    if (!start) goto done;
++    size_t end = start;
++    for (int field = 3; field <= 28; field++) {
++        start = end + 1;
++        end = start;
++        while (end < (size_t)n && line[end] != ' ') end++;
++        if (end >= (size_t)n) goto done;
++    }
++    char address[20];
++    size_t digits = 0;
++    buf_append_u64(address, sizeof(address), &digits, g_state.guest_startstack);
++    size_t tail = (size_t)n - end;
++    if (start + digits + tail > sizeof(sc->path_a)) goto done;
++    u_memmove(line + start + digits, line + end, tail);
++    u_memcpy(line + start, address, digits);
++    result = create_memfd_with_content("stat", line, start + digits + tail, flags);
++done:
++    ulexec_release_scratch(sc);
++    return result;
++}
++
+ static size_t vproc_synth_size(vproc_kind_t kind) {
+     char tmp[64];
+     switch (kind) {
+     case VPROC_SELF_CMDLINE:         return g_guest_cmdline_len;
+     case VPROC_SELF_AUXV:            return g_guest_auxv_len;
++    case VPROC_SELF_STAT:
+     case VPROC_SELF_MAPS:
+     case VPROC_SELF_STATUS:
+     case VPROC_SELF_MOUNTINFO:
+@@ -6031,6 +6091,7 @@
+ static int vproc_always_synth_stat(vproc_kind_t kind) {
+     if (kind == VPROC_SELF_CMDLINE ||
+         kind == VPROC_SELF_AUXV ||
++        kind == VPROC_SELF_STAT ||
+         kind == VPROC_SELF_MAPS ||
+         kind == VPROC_SELF_STATUS ||
+         kind == VPROC_SELF_MOUNTINFO ||
+@@ -6864,12 +6925,9 @@
+         if (is_opath) {
+             return fd;
+         }
+-        int cloexec = (flags & U_O_CLOEXEC) ? 1 : 0;
+-        fd = vproc_relocate_cg_fd(fd, cloexec);
+-        if (!ulexec_is_cg_fd((int)fd)) {
+-            vproc_reap_stale_cg_dirs();
+-            fd = vproc_relocate_cg_fd(fd, cloexec);
+-        }
++        /* OpenJDK closes descriptors above the first free slot while scanning
++         * /proc/self/fd. Moving the DIR there makes Bionic detect a double close.
++         * Track the original descriptor for filtered getdents instead. */
+         return vproc_register_tracked_fd(fd, VPROC_SELF_FD_DIR, 0, 0, 0);
+     }
+ 
+@@ -7143,6 +7201,10 @@
+     if (kind == VPROC_SELF_AUXV) {
+         return create_memfd_with_content("auxv", (const char *)g_guest_auxv,
+                                          g_guest_auxv_len, flags);
++    }
++
++    if (kind == VPROC_SELF_STAT) {
++        return synth_self_stat(vpath, flags);
+     }
+
+     if (kind == VPROC_SELF_MAPS) {

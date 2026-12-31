@@ -176,7 +176,7 @@ static void deliver_signal(int master, pid_t child_pid, uint8_t sig) {
     }
 }
 
-static void exec_child(const char *slave_path, const char *shell, const char *cwd) {
+static void exec_child(const char *slave_path, const char *shell, const char *cwd, const char *command) {
     signal(SIGPIPE, SIG_DFL);
     signal(SIGINT, SIG_DFL);
     signal(SIGQUIT, SIG_DFL);
@@ -204,21 +204,27 @@ static void exec_child(const char *slave_path, const char *shell, const char *cw
         if (chdir("/data/local/tmp") != 0) (void)chdir("/");
     }
 
-    static const char *const keep_vars[] = {
+    const bool root = getuid() == 0;
+    const char *const keep_vars[] = {
         "ANDROID_ROOT", "ANDROID_DATA", "ANDROID_RUNTIME_ROOT",
         "ANDROID_ART_ROOT", "ANDROID_I18N_ROOT", "ANDROID_TZDATA_ROOT",
+        root ? NULL : "HOME", root ? NULL : "TMPDIR",
     };
     char *envp[20];
     size_t envc = 0;
     envp[envc++] = "TERM=xterm-256color";
     envp[envc++] = "COLORTERM=truecolor";
     envp[envc++] = "LANG=C.UTF-8";
-    envp[envc++] = "HOME=/data/local/tmp";
-    envp[envc++] = "TMPDIR=/data/local/tmp";
+    // su must never import the app's writable home into a privileged shell.
+    if (root) {
+        envp[envc++] = "HOME=/data/local/tmp";
+        envp[envc++] = "TMPDIR=/data/local/tmp";
+    }
     envp[envc++] = "PATH=/system/bin:/system/xbin:/vendor/bin:/apex/com.android.runtime/bin:/sbin";
 
-    char inherited_buf[6][256];
-    for (size_t i = 0; i < sizeof(keep_vars) / sizeof(keep_vars[0]); i++) {
+    enum { keep_count = sizeof(keep_vars) / sizeof(keep_vars[0]) };
+    char inherited_buf[keep_count][256];
+    for (size_t i = 0; i < keep_count && keep_vars[i]; i++) {
         const char *val = getenv(keep_vars[i]);
         if (val && val[0] == '/') {
             int n = snprintf(inherited_buf[i], sizeof(inherited_buf[i]), "%s=%s", keep_vars[i], val);
@@ -229,9 +235,7 @@ static void exec_child(const char *slave_path, const char *shell, const char *cw
     }
     envp[envc] = NULL;
 
-    char *argv[2];
-    argv[0] = (char *)shell;
-    argv[1] = NULL;
+    char *argv[] = {(char *)shell, command ? "-c" : NULL, (char *)command, NULL};
     execve(shell, argv, envp);
     _exit(127);
 }
@@ -272,6 +276,7 @@ static void send_exit_and_quit(int status) {
 
 int main(int argc, char **argv) {
     const char *shell = "/system/bin/sh";
+    const char *command = NULL;
     const char *cwd = "/data/local/tmp";
     uint16_t cols = 80;
     uint16_t rows = 24;
@@ -279,6 +284,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--shell") == 0 && i + 1 < argc) {
             shell = argv[++i];
+        } else if (strcmp(argv[i], "--command") == 0 && i + 1 < argc) {
+            command = argv[++i];
         } else if (strcmp(argv[i], "--cwd") == 0 && i + 1 < argc) {
             cwd = argv[++i];
         } else if (strcmp(argv[i], "--cols") == 0 && i + 1 < argc) {
@@ -323,7 +330,7 @@ int main(int argc, char **argv) {
     if (child_pid == 0) {
         close(sig_pipe[0]);
         close(sig_pipe[1]);
-        exec_child(slave_path, shell, cwd);
+        exec_child(slave_path, shell, cwd, command);
     }
 
     if (set_nonblock(master) != 0 || set_nonblock(STDIN_FILENO) != 0) {

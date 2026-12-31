@@ -2,12 +2,13 @@ package io.github.ccch1mneyyy.dsh_app.runtime
 
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 
 /**
- * The default launch where available: the same prepared PRoot command, run by tawc's
+ * Enabled by default where available. Reuses the prepared PRoot command with
  * libtawcroot.so (seccomp + SIGSYS path translation, no ptrace). The guest tree
  * and command are unchanged; hard links live in a store next to the rootfs
- * ([TawcrootLinks] turns them back into files before PRoot or Direct run).
+ * ([TawcrootLinks] turns them back into files before another launcher runs).
  */
 object TawcrootLaunch {
     const val LIBRARY = "libtawcroot.so"
@@ -17,6 +18,13 @@ object TawcrootLaunch {
     const val UNSUPPORTED = "tawcrootUnsupported"
     const val NOT_BUNDLED = "tawcrootNotBundled"
     const val API_TOO_OLD = "tawcrootApiTooOld"
+
+    /** The exit belongs to the failed attempt, not the compatible process that replaced it. */
+    data class Exit(val runtime: String, val code: Int) {
+        fun forFallback(preference: DirectLaunch.Preference, reason: String?): Int? =
+            // DshProcess reports -1 when waitFor was interrupted.
+            code.takeIf { it != -1 && reason == FAILED && preference.failed && preference.runtime == runtime }
+    }
 
     data class DevView(val directory: String, val links: Map<String, String>)
 
@@ -62,7 +70,7 @@ object TawcrootLaunch {
             // Bionic's resolver reaches netd's DNS proxy through this socket. The guest's
             // glibc tools read /etc/resolv.conf, but bionic-linked tools (Termux JDK/Gradle)
             // do not, so without the link they cannot resolve any name.
-            if (File("/dev/socket/dnsproxyd").exists()) put("socket/dnsproxyd", "/dev/socket/dnsproxyd")
+            put("socket/dnsproxyd", "/dev/socket/dnsproxyd")
         })
         val properties = "/dev/__properties__"
         val fixed = linkedMapOf<String, String?>(
@@ -113,6 +121,21 @@ object TawcrootLaunch {
         argv += prootArgv.drop(envAt)
         val environment = hostEnvironment.filterKeys { !it.startsWith("PROOT_") && it != "LD_LIBRARY_PATH" }
         return Plan(argv, environment, "$rootfs/root", view)
+    }
+
+    /**
+     * A bind exposes the full path, but Node resolves each ancestor with lstat first.
+     * Only back the parent directories inside the guest. Never follow a guest link
+     * into the host or copy any data from the original Direct installation.
+     */
+    internal fun prepareAliasParents(rootfs: File): Boolean {
+        val root = rootfs.canonicalFile.toPath()
+        var dir = root
+        for (part in root.parent) {
+            dir = dir.resolve(part)
+            if (!Files.isDirectory(dir, NOFOLLOW_LINKS) && !dir.toFile().mkdir()) return false
+        }
+        return true
     }
 
     /** (Re)creates the dev view's links; nothing else lives in that directory. */

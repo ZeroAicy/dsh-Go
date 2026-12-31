@@ -108,6 +108,8 @@ void main() {
     expect(find.text('0'), findsOneWidget);
     expect(find.text('90'), findsOneWidget);
     expect(find.text('95'), findsOneWidget);
+    await Scrollable.ensureVisible(tester.element(find.text(appL10n.agentCodexCompactAt)), alignment: 0.5);
+    await tester.pumpAndSettle();
     await tester.tap(find.text(appL10n.agentCodexCompactAt));
     await tester.pumpAndSettle();
     final fields = find.byType(TextFormField);

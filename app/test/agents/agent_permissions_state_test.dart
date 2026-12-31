@@ -6,18 +6,26 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dsh_app/l10n/l10n.dart';
+import 'package:dsh_app/state/agent_activity_state.dart';
 import 'package:dsh_app/state/agent_backend_state.dart';
 import 'package:dsh_app/state/agent_settings_state.dart';
 import 'package:dsh_app/state/agent_transcript_cache.dart';
+import 'package:dsh_app/state/attachments.dart';
 import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
+import 'package:dsh_app/state/notify_state.dart';
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../chat/support/harness.dart' show tinyPng;
+
 class _AgentSocket extends StreamView<dynamic> implements WebSocket {
+  @override
+  Duration? pingInterval;
+
   _AgentSocket(_FakeAgentServer host) : this._(host, StreamController<dynamic>());
   _AgentSocket._(this.host, this.incoming) : super(incoming.stream);
 
@@ -133,6 +141,88 @@ Map<String, Object?> _attachment(
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('Codex acceptance releases the composer even without an echoed user.message', () async {
+    const host = HostRef.ssh('codex-input');
+    SharedPreferences.setMockInitialValues({});
+    final dir = await Directory.systemTemp.createTemp('codex_send_');
+    final cache = AgentTranscriptCache(root: () async => dir);
+    addTearDown(() => dir.delete(recursive: true));
+    addTearDown(cache.flush);
+    final server = _FakeAgentServer();
+    server.handlers['open'] = (req, socket) =>
+        socket.push({'id': req['id'], 'ok': true, 'result': _attachment('codex', 'new')});
+    server.handlers['submit'] = (req, socket) => socket.push({
+      'id': req['id'],
+      'ok': true,
+      'result': {'accepted': true},
+    });
+    final client = server.client();
+    addTearDown(client.close);
+    final container = ProviderContainer(
+      overrides: [
+        activeHostProvider.overrideWith(() => _FixedHost(host)),
+        activeAgentBackendProvider.overrideWithValue('codex'),
+        agentTranscriptCacheProvider.overrideWithValue(cache),
+        agentBackendsConnectionProvider.overrideWithValue(
+          HostConnection(client: client, isLocal: false, kind: HostKind.ssh, hostId: host.id),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    final controller = container.read(agentChatProvider.notifier);
+    expect(await controller.send('first'), isTrue);
+    expect(container.read(agentChatProvider).pending, isNull);
+    expect(container.read(agentChatProvider).sent.single.prompt.text, 'first');
+    final socket = server.lastSocket!;
+    void push(Map<String, Object?> event) => socket.push({
+      'op': 'events', 'key': 'codex/new', 'events': [event],
+    });
+    final before = container.read(agentChatProvider);
+    push({'type': 'turn.start', 'turn': 1});
+    await pumpEventQueue();
+    expect(before.running, isFalse);
+    expect(container.read(agentChatProvider).running, isTrue);
+    final waiting = <Map<String, Object?>>[];
+    server.handlers['submit'] = (req, _) => waiting.add(req);
+    final second = controller.send('second', steer: true);
+    await pumpEventQueue();
+    expect(waiting.single['placement'], 'steer');
+    push({'type': 'user.message', 'id': (waiting.first['input'] as Map)['clientMessageId'], 'text': 'second', 'seq': 1});
+    await pumpEventQueue();
+    final third = controller.send('third');
+    await pumpEventQueue();
+    expect(waiting.last['placement'], 'followup');
+    void accept(int index) => socket.push({
+      'id': waiting[index]['id'], 'ok': true, 'result': {'accepted': true},
+    });
+    accept(0);
+    expect(await second, isTrue);
+    expect(container.read(agentChatProvider).pending?.text, 'third');
+    accept(1);
+    expect(await third, isTrue);
+    expect(container.read(agentChatProvider).pending, isNull);
+    expect(server.requests.where((r) => r['op'] == 'submit'), hasLength(3));
+    expect(server.requests.where((r) => r['op'] == 'compact'), isEmpty);
+    expect(container.read(agentChatProvider).sent.map((e) => e.prompt.text), ['first', 'third']);
+    push({'type': 'user.message', 'id': 'alternate', 'anchor': 'alternate', 'source': 'user', 'seq': 2, 'text': 'first'});
+    push({'type': 'user.message', 'id': (waiting.last['input'] as Map)['clientMessageId'], 'seq': 3, 'text': 'third'});
+    await pumpEventQueue();
+    expect(container.read(agentChatProvider).sent, isEmpty);
+    server.handlers['submit'] = (req, socket) => socket.push({
+      'id': req['id'], 'ok': false, 'error': {'code': 'bad-request', 'message': 'file refused'},
+    });
+    expect(await controller.send('keep my draft'), isFalse);
+    push({'type': 'assistant.delta', 'attemptId': 'a', 'delta': {'kind': 'text', 'text': 'still running'}});
+    await Future<void>.delayed(const Duration(milliseconds: 75));
+    expect(container.read(agentChatProvider).error, 'file refused');
+    expect(container.read(agentChatProvider).sent, isEmpty);
+    server.handlers['submit'] = (req, socket) => socket.push({
+      'id': req['id'], 'ok': false, 'error': {'code': 'submission-unknown', 'message': 'unknown'},
+    });
+    expect(await controller.send('never retry automatically'), isTrue);
+    expect(container.read(agentChatProvider).error, appL10n.agentSubmitUnsure);
+  });
+
   test('Codex retains the same chat on refused resume, retry and refused deletion', () async {
     const host = HostRef.ssh('codex-retry');
     const preference = 'agent_session.ssh.codex-retry.codex';
@@ -227,6 +317,124 @@ void main() {
     );
   });
 
+  test('SSH agent restore keeps the chat and transcript with the saved account', () async {
+    const host = HostRef.ssh('pc-retarget');
+    const first = SshHostConfig(id: 'pc-retarget', name: 'Lab', host: 'lab.invalid', user: 'alice');
+    SharedPreferences.setMockInitialValues({
+      HostsController.prefsKey: jsonEncode([first.toJson()]),
+      'agent_session.ssh.pc-retarget.claude': jsonEncode({'sessionId': 'same', 'cwd': '/alice', 'title': 'Alice'}),
+    });
+    final cache = AgentTranscriptCache(root: () => Future.error('memory-only'));
+    cache.write('ssh.pc-retarget', 'claude/same', [
+      {'type': 'user.message', 'id': 'u1', 'text': 'Alice only'},
+    ]);
+    addTearDown(cache.flush);
+    final alice = _FakeAgentServer(), bob = _FakeAgentServer();
+    HostConnection connect(_FakeAgentServer server) {
+      server.handlers['attach'] = (req, s) => s.push({
+        'id': req['id'],
+        'ok': false,
+        'error': {'code': 'not-live', 'message': 'session closed'},
+      });
+      final client = server.client();
+      addTearDown(client.close);
+      return HostConnection(client: client, isLocal: false, kind: HostKind.ssh, hostId: host.id);
+    }
+
+    final a = connect(alice), b = connect(bob);
+    var returning = false;
+    final scope = ProviderContainer.test(
+      overrides: [
+        activeHostProvider.overrideWith(() => _FixedHost(host)),
+        agentBackendChoiceProvider.overrideWith(() => _FixedChoice('claude')),
+        agentTranscriptCacheProvider.overrideWithValue(cache),
+        activeConnectionProvider.overrideWith((ref) {
+          final user = ref.watch(hostsProvider.select((s) => s.sshById(host.id)?.user));
+          if (user == 'bob') return AsyncData(b);
+          // ignore: invalid_use_of_internal_member
+          if (returning) return const AsyncLoading<HostConnection?>().copyWithPrevious(AsyncData(b));
+          return AsyncData(a);
+        }),
+      ],
+    );
+    final hosts = scope.read(hostsProvider.notifier);
+    await hosts.ready;
+    final chat = scope.listen(agentChatProvider, (_, _) {});
+    Future<void> settle() async {
+      await scope.pump();
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    await settle();
+    expect(chat.read().saved?.cwd, '/alice');
+    expect(chat.read().items, isNotEmpty);
+    await hosts.saveSsh(first.copyWith(name: 'Renamed'));
+    await settle();
+    expect(chat.read().saved?.title, 'Alice');
+    expect(alice.requests.where((r) => r['op'] == 'attach'), hasLength(1));
+
+    await hosts.saveSsh(first.copyWith(user: 'bob'));
+    await settle();
+    expect(bob.requests.where((r) => r['op'] == 'attach' || r['op'] == 'preview'), isEmpty);
+    expect(chat.read().sessionId, isNull);
+    await scope
+        .read(agentChatProvider.notifier)
+        .resume(const AgentSessionSummary(id: 'same', cwd: '/bob', title: 'Bob'), attachOnly: true);
+    expect(chat.read().items, isEmpty);
+    expect(chat.read().saved?.cwd, '/bob');
+
+    returning = true;
+    await hosts.saveSsh(first);
+    await settle();
+    expect(bob.requests.where((r) => r['op'] == 'attach'), hasLength(1));
+    expect(chat.read().sessionId, isNull);
+    returning = false;
+    scope.invalidate(activeConnectionProvider);
+    await settle();
+    expect(chat.read().saved?.cwd, '/alice');
+    expect(chat.read().items, isNotEmpty);
+  });
+
+  test('a cold notification for an edited SSH account does not replace the original selection', () async {
+    const host = HostRef.ssh('pc-cold');
+    const first = SshHostConfig(id: 'pc-cold', name: 'Lab', host: 'lab.invalid', user: 'alice');
+    const original = 'agent_session.ssh.pc-cold.claude';
+    final saved = jsonEncode({'sessionId': 'old', 'cwd': '/alice', 'title': 'Alice'});
+    SharedPreferences.setMockInitialValues({
+      HostsController.prefsKey: jsonEncode([first.toJson()]),
+      original: saved,
+    });
+    final previous = ProviderContainer.test();
+    await previous.read(hostsProvider.notifier).saveSsh(first.copyWith(user: 'bob'));
+    final server = _FakeAgentServer();
+    server.handlers['attach'] = (req, s) =>
+        s.push({'id': req['id'], 'ok': true, 'result': _attachment('claude', 'new')});
+    final client = server.client();
+    addTearDown(client.close);
+    final scope = ProviderContainer.test(
+      overrides: [
+        activeHostProvider.overrideWith(() => _FixedHost(host)),
+        agentBackendChoiceProvider.overrideWith(() => _FixedChoice('claude')),
+        activeConnectionProvider.overrideWith(
+          (ref) => ref.watch(hostsProvider).loaded
+              ? AsyncData(HostConnection(client: client, isLocal: false, kind: HostKind.ssh, hostId: host.id))
+              : const AsyncLoading(),
+        ),
+      ],
+    );
+    final chat = scope.listen(agentChatProvider, (_, _) {});
+    scope.read(agentChatProvider.notifier).openNotification('new');
+    await scope.read(hostsProvider.notifier).ready;
+    await scope.pump();
+    await Future<void>.delayed(Duration.zero);
+    expect((await SharedPreferences.getInstance()).getString(original), saved);
+    expect(chat.read().sessionId, 'new');
+    await scope.read(hostsProvider.notifier).saveSsh(first.copyWith(user: 'bob', name: 'Renamed'));
+    await scope.pump();
+    await Future<void>.delayed(Duration.zero);
+    expect(server.requests.where((r) => r['op'] == 'attach').map((r) => r['key']), ['claude/new']);
+  });
+
   test('asleep chat stores pending mode without mutating global defaults and applies it on resume', () async {
     const host = HostRef.ssh('pc-asleep');
     final tempDir = await Directory.systemTemp.createTemp('agent_perm_test_');
@@ -238,6 +446,7 @@ void main() {
     });
 
     final cache = AgentTranscriptCache(root: () async => tempDir);
+    addTearDown(cache.flush);
     cache.write('ssh.pc-asleep', 'claude/s-old', [
       {'type': 'session.ready', 'permissionMode': 'default'},
       {'type': 'user.message', 'id': 'u1', 'seq': 1, 'time': 1, 'source': 'user', 'text': 'hello', 'blocks': <Object?>[]},
@@ -321,6 +530,7 @@ void main() {
     });
 
     final cache = AgentTranscriptCache(root: () async => tempDir);
+    addTearDown(cache.flush);
     cache.write('ssh.pc-asleep-old', 'claude/s-old2', [
       {'type': 'session.ready', 'permissionMode': 'default'},
       {'type': 'user.message', 'id': 'u1', 'seq': 1, 'time': 1, 'source': 'user', 'text': 'hi', 'blocks': <Object?>[]},
@@ -400,6 +610,84 @@ void main() {
     expect(asleepChat.pickedPending, 'bypassPermissions');
     expect(capturedRef.read(agentChatControlsProvider).view.mode, 'bypassPermissions');
     expect(capturedRef.read(agentChatDefaultsProvider('claude')).mode, 'default');
+  });
+
+  test('#4425 #4555 a screenshot stays bound through wake and a fast ACP reply before submit returns', () async {
+    const host = HostRef.ssh('pet-pc');
+    const backend = 'acp:opencode';
+    final tempDir = await Directory.systemTemp.createTemp('agent_pet_');
+    addTearDown(() => tempDir.delete(recursive: true));
+    SharedPreferences.setMockInitialValues({});
+    final server = _FakeAgentServer();
+    final attachment = _attachment(backend, 'work:1');
+    (attachment['capabilities'] as Map)['images'] = {
+      'mediaTypes': ['image/png', 'image/jpeg'],
+      'maxImageBytes': 5 << 20,
+      'maxMessageImageBytes': 20 << 20,
+      'maxImagesPerMessage': 8,
+      'maxImageDimension': 8000,
+      'maxImagePixels': 32000000,
+    };
+    server.handlers['open'] = (req, s) => s.push({'id': req['id'], 'ok': true, 'result': attachment});
+    server.handlers['submit'] = (req, s) {
+      final input = req['input'] as Map;
+      s.push({
+        'op': 'events',
+        'key': attachment['key'],
+        'events': [
+          {'type': 'turn.start', 'turn': 1},
+          {'type': 'user.message', 'id': input['clientMessageId'], 'text': 'look'},
+          {
+            'type': 'assistant.message',
+            'attemptId': 'answer',
+            'blocks': [
+              {'type': 'text', 'text': 'Screen summary'},
+            ],
+          },
+          {
+            'type': 'turn.end',
+            'turn': 1,
+            'reason': {'kind': 'completed'},
+          },
+        ],
+      });
+      s.push({
+        'op': 'events',
+        'key': attachment['key'],
+        'events': [
+          {'type': 'session.title', 'title': 'Review'},
+        ],
+      });
+      s.push({'id': req['id'], 'ok': true, 'result': {'accepted': true}});
+    };
+    final client = server.client();
+    addTearDown(client.close);
+    final scope = ProviderContainer(
+      overrides: [
+        activeHostProvider.overrideWith(() => _FixedHost(host)),
+        agentBackendChoiceProvider.overrideWith(() => _FixedChoice(backend)),
+        agentTranscriptCacheProvider.overrideWithValue(AgentTranscriptCache(root: () async => tempDir)),
+        activeConnectionProvider.overrideWithValue(
+          AsyncData(HostConnection(client: client, isLocal: false, kind: host.kind, hostId: host.id, hasDsh: false)),
+        ),
+      ],
+    );
+    addTearDown(scope.dispose);
+    final replies = <String?>[];
+    scope.listen(agentActivityProvider, (previous, next) {
+      if (agentTurnEnd(previous, next) != null) replies.add(agentPetReply(scope.read(agentChatProvider)));
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    final chat = scope.read(agentChatProvider.notifier);
+    final image = DraftAttachment.sniff('screen.png', tinyPng);
+    expect(await chat.askFromPet('look', (view) => view.session == null, screenshot: image), isFalse);
+    expect(server.requests.where((req) => req['op'] == 'submit'), isEmpty);
+    expect(await chat.askFromPet('look', (view) => view.sessionId == 'work:1', screenshot: image), isTrue);
+    await scope.pump();
+    final request = server.requests.singleWhere((req) => req['op'] == 'submit');
+    expect(jsonEncode(request['input']), contains('image/png'));
+    expect(scope.read(agentActivityProvider)?.host, host);
+    expect(replies, ['Screen summary']);
   });
 
   test('create passes default mode, setMode surfaces errors, and allowForSession switches to bypass with fallback', () async {

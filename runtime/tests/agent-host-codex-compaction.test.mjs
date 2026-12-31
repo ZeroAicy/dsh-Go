@@ -224,12 +224,12 @@ for (const [name, Hub] of [['bridge', Bridge], ['host', Host]]) {
     assert.deepEqual(f.calls, ['submit', 'compact', 'compact']);
   });
 
-  test(name + ': raising the thresholds allows more than 100 replies and releases a failure fence', async t => {
+  test(name + ': raising the thresholds allows more than 100 replies and re-enables automatic compaction', async t => {
     const f = await fixture(t, Hub);
     f.session.capabilities.compact.run = async () => { f.calls.push('failed'); throw new Error('failed'); };
     await f.configure(1, 3);
     f.start(); f.emit(usage(1)); f.end(); await tick();
-    assert.equal((await f.send('blocked')).dropped, true);
+    assert.equal(f.count(), 1);
     await f.configure(110, 120);
     assert.equal((await f.send('now-allowed')).accepted, true);
     f.start(2); f.emit(...replies(109)); await tick();
@@ -304,11 +304,12 @@ for (const [name, Hub] of [['bridge', Bridge], ['host', Host]]) {
     f.start(); f.emit(...replies(95)); f.end(); await tick();
     f.start(2); f.emit(compacting()); f.end(2, 'error'); await tick();
     assert.equal(f.watch().events.find(e => e.type === 'compaction.end').ok, false);
-    assert.equal((await f.send('blocked')).dropped, true);
-    assert.deepEqual(f.calls, ['compact']);
+    assert.equal(f.count(), 95);
+    assert.equal((await f.send('after-failure')).accepted, true);
+    assert.deepEqual(f.calls, ['compact', 'submit']);
     await f.hub.compact(f.key); f.start(3); f.emit(compacting(), replaced); f.end(3); await tick();
     assert.equal((await f.send('retry')).accepted, true);
-    assert.deepEqual(f.calls, ['compact', 'compact', 'submit']);
+    assert.deepEqual(f.calls, ['compact', 'submit', 'compact', 'submit']);
   });
 
   test(name + ': an unknown cancellation outcome never starts compaction', async t => {
@@ -345,8 +346,12 @@ for (const [name, Hub] of [['bridge', Bridge], ['host', Host]]) {
     f.emit(...replies(90)); f.end(); await tick(); await tick();
     f.emit({ type: 'session.status', status: 'idle' }); await tick();
     assert.deepEqual(f.calls, ['failed']);
-    assert.match((await f.send('after-error')).reason, /compact/);
     assert.ok(f.watch().events.some(e => e.type === 'notice' && e.level === 'error'));
+    assert.equal((await f.send('after-error')).accepted, true);
+    await f.reopen(); await tick();
+    assert.equal(f.count(), 90);
+    assert.equal((await f.send('after-reopen')).accepted, true);
+    assert.deepEqual(f.calls, ['failed', 'submit', 'submit']);
   });
 
   test(name + ': other backends keep their own policies', async t => {

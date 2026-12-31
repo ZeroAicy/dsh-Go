@@ -1,6 +1,6 @@
 part of 'agent_session_list.dart';
 
-enum _SessionAction { rename, delete }
+enum _CodexSessionAction { rename, delete }
 
 class AgentSessionMore extends StatelessWidget {
   const AgentSessionMore({super.key, required this.onPressed});
@@ -19,9 +19,12 @@ Future<void> showAgentSessionActions(BuildContext context, AgentSessionSummary s
   final container = ProviderScope.containerOf(context, listen: false);
   final host = container.read(activeHostProvider);
   final client = container.read(agentBackendsConnectionProvider)?.client;
+  final scope = container.read(agentHistoryScopeProvider);
+  var catalog = AgentSessionsController._catalog(host, 'codex');
+  if (host.kind == HostKind.ssh) catalog += '@${scope.sshTarget ?? 'unbound'}';
   final l10n = context.l10n;
   final name = agentSessionTitle(session);
-  final action = await showAppSheet<_SessionAction>(
+  final action = await showAppSheet<_CodexSessionAction>(
     context,
     builder: (sheet) => SafeArea(
       top: false,
@@ -36,14 +39,14 @@ Future<void> showAgentSessionActions(BuildContext context, AgentSessionSummary s
                 icon: AppIcons.rename,
                 title: l10n.commonRename,
                 chevron: false,
-                onTap: () => Navigator.pop(sheet, _SessionAction.rename),
+                onTap: () => Navigator.pop(sheet, _CodexSessionAction.rename),
               ),
               ListPageRow(
                 icon: AppIcons.delete,
                 title: l10n.commonDelete,
                 danger: true,
                 chevron: false,
-                onTap: () => Navigator.pop(sheet, _SessionAction.delete),
+                onTap: () => Navigator.pop(sheet, _CodexSessionAction.delete),
               ),
             ],
           ),
@@ -53,7 +56,7 @@ Future<void> showAgentSessionActions(BuildContext context, AgentSessionSummary s
   );
   if (action == null || !context.mounted) return;
   String? title;
-  if (action == _SessionAction.rename) {
+  if (action == _CodexSessionAction.rename) {
     title = await showTextPrompt(context, title: l10n.commonRename, initial: session.title, maxLength: 80);
     if (title == null || title.isEmpty || title == session.title) return;
   } else if (!await confirmDelete(context, title: name, body: l10n.agentHistoryDeleteBody)) {
@@ -69,12 +72,12 @@ Future<void> showAgentSessionActions(BuildContext context, AgentSessionSummary s
       throw DshTransportException(l10n.agentBackendOffline);
     }
     final chat = container.read(agentChatProvider.notifier);
-    if (action == _SessionAction.delete) {
+    if (action == _CodexSessionAction.delete) {
       await chat.deleteSavedSession(session.id, confirmed: true);
     } else {
       await chat.renameSavedSession(session.id, title!);
     }
-    await _updateSessionLists(context.mounted ? container : null, host, session.id, title);
+    await _updateSessionLists(context.mounted ? container : null, host, catalog, session.id, title);
   } on DshException catch (error) {
     if (!context.mounted) return;
     final message = switch (error) {
@@ -94,8 +97,13 @@ Future<void> showAgentSessionActions(BuildContext context, AgentSessionSummary s
   }
 }
 
-Future<void> _updateSessionLists(ProviderContainer? container, HostRef host, String sessionId, String? title) async {
-  final name = '${AgentSessionsController._prefix}.${host.kind.name}.${host.id}.codex';
+Future<void> _updateSessionLists(
+  ProviderContainer? container,
+  HostRef host,
+  String name,
+  String sessionId,
+  String? title,
+) async {
   final memory = AgentSessionsController._memory;
   for (final id in memory.keys.where((key) => key.startsWith('$name\n'))) {
     memory[id] = [

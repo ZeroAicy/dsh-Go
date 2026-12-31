@@ -24,7 +24,13 @@ enum RootApprovalPolicy {
 }
 
 class RootAuditEntry {
-  const RootAuditEntry({required this.at, required this.client, required this.method, required this.target, required this.outcome});
+  const RootAuditEntry({
+    required this.at,
+    required this.client,
+    required this.method,
+    required this.target,
+    required this.outcome,
+  });
 
   factory RootAuditEntry.fromMap(Map<Object?, Object?> value) => RootAuditEntry(
     at: DateTime.fromMillisecondsSinceEpoch(_int(value['at'])),
@@ -119,35 +125,15 @@ class RootActionResult {
   final RootGateStatus? status;
 }
 
-class RootChannel {
-  const RootChannel();
+abstract class PtyChannel {
+  const PtyChannel(this._methods);
 
-  static const _methods = MethodChannel('dsh/root');
+  final MethodChannel _methods;
+  Stream<Map<Object?, Object?>> get events;
 
-  // One shared native subscription: a second `receiveBroadcastStream` would
-  // replace the first listener on the native side.
-  static final Stream<Map<Object?, Object?>> _events = const EventChannel(
-    'dsh/root/events',
-  ).receiveBroadcastStream().where((event) => event is Map).map((event) => _map(event));
-
-  /// `kind: gate` (a full status) and `kind: pty` (`output` / `state` / `closed`).
-  Stream<Map<Object?, Object?>> get events => _events;
-
-  /// Null when the native side is missing or failed: callers stay locked.
-  Future<RootGateStatus?> status() => _status('status');
-
-  /// Rescans the enabled plugins on disk now.
-  Future<RootGateStatus?> refreshGate() => _status('refreshGate');
-
-  Future<RootActionResult> authorize() => _action('authorize');
-
-  Future<RootActionResult> setBridgeEnabled(bool enabled) => _action('setBridgeEnabled', {'enabled': enabled});
-
-  Future<RootActionResult> setPolicy(RootApprovalPolicy policy, {Duration? ttl}) =>
-      _action('setPolicy', {'policy': policy.name, 'ttlMs': ?ttl?.inMilliseconds});
-
-  /// Kills every live Root process and terminal.
-  Future<RootActionResult> revokeAll() => _action('revokeAll');
+  // One subscription per channel. A second native listen replaces the first.
+  static Stream<Map<Object?, Object?>> _stream(EventChannel channel) =>
+      channel.receiveBroadcastStream().where((event) => event is Map).map(_map);
 
   // ── Terminals (errors surface as [PlatformException] with a stable code) ──
 
@@ -157,16 +143,21 @@ class RootChannel {
 
   Future<List<Object?>> ptyList() async => _list(await _methods.invokeMethod<Object?>('ptyList'));
 
-  Future<Map<Object?, Object?>> ptyCreate(String id, {required int cols, required int rows, String? shellPath, String? cwd}) async =>
-      _map(
-        await _methods.invokeMethod<Object?>('ptyCreate', {
-          'id': id,
-          'cols': cols,
-          'rows': rows,
-          'shellPath': ?shellPath,
-          'cwd': ?cwd,
-        }),
-      );
+  Future<Map<Object?, Object?>> ptyCreate(
+    String id, {
+    required int cols,
+    required int rows,
+    String? shellPath,
+    String? cwd,
+  }) async => _map(
+    await _methods.invokeMethod<Object?>('ptyCreate', {
+      'id': id,
+      'cols': cols,
+      'rows': rows,
+      'shellPath': ?shellPath,
+      'cwd': ?cwd,
+    }),
+  );
 
   Future<bool> ptyRename(String id, String title) async =>
       await _methods.invokeMethod<Object?>('ptyRename', {'id': id, 'title': title}) == true;
@@ -192,6 +183,38 @@ class RootChannel {
       await _methods.invokeMethod<Object?>('ptySignal', {'id': id, 'signal': signal}) == true;
 
   static List<Object?> _list(Object? value) => value is List ? value.cast<Object?>() : const [];
+}
+
+class SystemPtyChannel extends PtyChannel {
+  const SystemPtyChannel() : super(const MethodChannel('dsh/system-pty'));
+
+  static final _events = PtyChannel._stream(const EventChannel('dsh/system-pty/events'));
+  @override
+  Stream<Map<Object?, Object?>> get events => _events;
+}
+
+class RootChannel extends PtyChannel {
+  const RootChannel() : super(const MethodChannel('dsh/root'));
+
+  static final _events = PtyChannel._stream(const EventChannel('dsh/root/events'));
+  @override
+  Stream<Map<Object?, Object?>> get events => _events;
+
+  /// Null when the native side is missing or failed: callers stay locked.
+  Future<RootGateStatus?> status() => _status('status');
+
+  /// Rescans the enabled plugins on disk now.
+  Future<RootGateStatus?> refreshGate() => _status('refreshGate');
+
+  Future<RootActionResult> authorize() => _action('authorize');
+
+  Future<RootActionResult> setBridgeEnabled(bool enabled) => _action('setBridgeEnabled', {'enabled': enabled});
+
+  Future<RootActionResult> setPolicy(RootApprovalPolicy policy, {Duration? ttl}) =>
+      _action('setPolicy', {'policy': policy.name, 'ttlMs': ?ttl?.inMilliseconds});
+
+  /// Kills every live Root process and terminal.
+  Future<RootActionResult> revokeAll() => _action('revokeAll');
 
   Future<RootGateStatus?> _status(String method) async {
     try {

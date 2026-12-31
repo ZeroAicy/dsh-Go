@@ -87,6 +87,15 @@ SessionLogEvent _replace(SessionLogEvent event, {String? type, int? time, Map<St
     });
 
 void main() {
+  test('native shell names survive trace export without command text', () {
+    for (final tool in ['android_shell', 'system_shell']) {
+      final call = PhoneTraceCall.fromMap({..._call('s', tool, 100, 150), 'command': 'id -u'});
+      final row = call.toJson(0, completeWaits: true);
+      expect(row['tool'], tool);
+      expect(row, isNot(contains('command')));
+    }
+  });
+
   group('native time accounting', () {
     test('partitions the native task window without counting human wait twice', () {
       final summary = PhoneTraceSummary(PhoneTrace.fromMap(_native())).toJson();

@@ -8,6 +8,9 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CodingErrorAction
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -144,10 +147,12 @@ internal class ByteRingBuffer(val capacity: Int = 256 * 1024) {
     private val buf = ByteArray(capacity)
     private var start = 0
     private var size = 0
+    private var overwritten = false
 
     @Synchronized
     fun append(data: ByteArray, offset: Int = 0, length: Int = data.size) {
         if (length <= 0) return
+        if (length > capacity - size) overwritten = true
         if (length >= capacity) {
             System.arraycopy(data, offset + length - capacity, buf, 0, capacity)
             start = 0
@@ -182,10 +187,27 @@ internal class ByteRingBuffer(val capacity: Int = 256 * 1024) {
 
     @Synchronized
     fun currentSize(): Int = size
+
+    @Synchronized
+    fun drainText(running: Boolean): Pair<String, Boolean> {
+        val bytes = snapshot()
+        var offset = (size - 32768).coerceAtLeast(0)
+        val truncated = overwritten || offset > 0
+        if (truncated) while (offset < size && bytes[offset].toInt() and 0xc0 == 0x80) offset++
+        val input = ByteBuffer.wrap(bytes, offset, size - offset)
+        val output = CharBuffer.allocate(input.remaining())
+        // A PTY can split a UTF-8 character across consecutive MCP reads.
+        Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPLACE).decode(input, output, !running)
+        start = (start + input.position()) % capacity
+        size = input.remaining()
+        overwritten = false
+        output.flip()
+        return output.toString() to truncated
+    }
 }
 
 /**
- * Manages interactive UID 0 PTY sessions backed by `libdsh-pty.so`.
+ * Manages one isolated pool of interactive PTY sessions backed by `libdsh-pty.so`.
  *
  * Enforces concurrency cap (4), 256 KiB scrollback ring per session, 16ms/16 KiB output batching,
  * 512 KiB backpressure, raw byte streaming (for cross-chunk UTF-8 decoding in xterm), and instant
@@ -196,9 +218,18 @@ internal class RootPtyManager(
     private val isGateUnlocked: () -> Boolean,
     private val onEvent: (Map<String, Any?>, () -> Unit) -> Unit,
     private val helperFileProvider: () -> File = { File(context.applicationInfo.nativeLibraryDir, "libdsh-pty.so") },
-    private val spawn: (List<String>) -> Process = RootProcess::startSu,
+    private val systemShell: SystemShell? = null,
+    private val spawn: (List<String>) -> Process = systemShell?.let { it::start } ?: RootProcess::startSu,
     private val commandBuilder: (String, String, String, Int, Int) -> List<String> = RootPtyProtocol::buildSuCommand,
 ) {
+    // This profile is created by the Android plugin, never from Flutter arguments.
+    class SystemShell(val uid: Int, val home: File, private val tmp: File) {
+        fun start(command: List<String>): Process = ProcessBuilder(command).apply {
+            environment()["HOME"] = home.path
+            environment()["TMPDIR"] = tmp.path
+        }.start()
+    }
+
     private class PtySession(
         val id: String,
         val shellPath: String,
@@ -256,7 +287,7 @@ internal class RootPtyManager(
     fun retain(id: String): Boolean = isGateUnlocked() && sessions.containsKey(id)
 
     fun environment(): Map<String, Any?> = mapOf(
-        "cwd" to DEFAULT_CWD,
+        "cwd" to (systemShell?.home?.path ?: DEFAULT_CWD),
         "maxInputBytes" to RootPtyProtocol.MAX_IN_FRAME,
         "maxBufferedBytes" to MAX_PENDING_BYTES,
         "maxCols" to 500,
@@ -265,6 +296,9 @@ internal class RootPtyManager(
     )
 
     fun shells(): List<Map<String, Any?>> {
+        if (systemShell != null) return listOf(
+            mapOf("path" to DEFAULT_SHELL, "name" to "sh", "args" to emptyList<String>()),
+        )
         val candidates = listOf(
             "/system/bin/sh" to "sh",
             "/system/xbin/bash" to "bash",
@@ -289,7 +323,9 @@ internal class RootPtyManager(
         rows: Int = 24,
         shellPath: String? = null,
         cwd: String? = null,
+        command: String? = null,
     ): Map<String, Any?> {
+        require(command == null || systemShell != null)
         if (!isGateUnlocked()) throw RootPtyException(RootAccessGate.REASON_PLUGIN_REQUIRED)
         if (!id.matches(ID_REGEX)) throw RootPtyException("invalidArguments")
         if (id in closedIds) throw RootPtyException("terminalClosed")
@@ -303,15 +339,18 @@ internal class RootPtyManager(
             if (activeCount() >= MAX_PTYS) throw RootPtyException("maxPtysReached")
         }
 
-        val resolvedShell = (shellPath?.takeIf { it.startsWith('/') && '\u0000' !in it }) ?: DEFAULT_SHELL
-        val resolvedCwd = (cwd?.takeIf { it.startsWith('/') && '\u0000' !in it }) ?: DEFAULT_CWD
+        val resolvedShell = if (systemShell != null) DEFAULT_SHELL else (shellPath?.takeIf { it.startsWith('/') && '\u0000' !in it }) ?: DEFAULT_SHELL
+        val resolvedCwd = systemShell?.home?.path ?: (cwd?.takeIf { it.startsWith('/') && '\u0000' !in it }) ?: DEFAULT_CWD
         val c = cols.coerceIn(2, 500)
         val r = rows.coerceIn(1, 200)
-        val cmd = commandBuilder(helper.path, resolvedShell, resolvedCwd, c, r)
+        val cmd = if (systemShell != null) {
+            listOf(helper.path, "--shell", resolvedShell, "--cwd", resolvedCwd, "--cols", c.toString(), "--rows", r.toString())
+                .let { if (command == null) it else it + listOf("--command", command) }
+        } else commandBuilder(helper.path, resolvedShell, resolvedCwd, c, r)
         val proc = try {
             spawn(cmd)
         } catch (_: Exception) {
-            throw RootPtyException("rootStartFailed")
+            throw RootPtyException(if (systemShell == null) "rootStartFailed" else "ptyStartFailed")
         }
 
         // Drain su stderr continuously so root-manager banners never block the helper.
@@ -328,7 +367,7 @@ internal class RootPtyManager(
             destroyProcess(proc)
             throw RootPtyException("denied")
         }
-        if (ready.uid != 0 || ready.childPid <= 1) {
+        if (ready.uid != (systemShell?.uid ?: 0) || ready.childPid <= 1) {
             destroyProcess(proc)
             throw RootPtyException("denied")
         }
@@ -341,7 +380,7 @@ internal class RootPtyManager(
             cwd = resolvedCwd,
             cols = c,
             rows = r,
-            title = "root@$shellName",
+            title = if (systemShell == null) "root@$shellName" else "android@$shellName",
             process = proc,
             childPid = ready.childPid,
         )
@@ -359,6 +398,18 @@ internal class RootPtyManager(
 
         startReader(session)
         return session.infoMap()
+    }
+
+    // Only the MCP pool has a single consumptive reader. Flutter keeps its replay buffer.
+    internal fun drain(id: String): Map<String, Any?> {
+        val session = sessions[id] ?: throw RootPtyException("terminalClosed")
+        return synchronized(session.lock) {
+            flushBatchLocked(session, forceDropToRingOnly = true)
+            val running = session.state == "running"
+            val (output, truncated) = session.scrollback.drainText(running)
+            mapOf("running" to running, "exitCode" to session.exitCode,
+                "errorCode" to session.error, "truncated" to truncated, "output" to output)
+        }
     }
 
     fun rename(id: String, title: String): Boolean {
@@ -481,6 +532,11 @@ internal class RootPtyManager(
         return true
     }
 
+    fun shutdown() {
+        killAll("shutdown")
+        flusher.shutdownNow()
+    }
+
     /** Immediately tears down every live root PTY process group (e.g. plugin uninstall / safe mode). */
     fun killAll(reason: String = "revoked") {
         val list = ArrayList(sessions.values)
@@ -516,7 +572,11 @@ internal class RootPtyManager(
                 }
                 runCatching { session.process.waitFor(600L, TimeUnit.MILLISECONDS) }
             }
-            // Closing stdin triggers immediate SIGKILL of -child_pid in UID 0 libdsh-pty.so.
+            // Let the helper reap its process group on EOF before killing the helper itself.
+            if (!graceful) {
+                runCatching { session.process.outputStream.close() }
+                runCatching { session.process.waitFor(600L, TimeUnit.MILLISECONDS) }
+            }
             destroyProcess(session.process)
         }
     }
@@ -583,9 +643,12 @@ internal class RootPtyManager(
                 synchronized(session.lock) {
                     if (session.state == "running") {
                         session.state = "exited"
-                        session.exitCode = exitInfo?.exitCode ?: runCatching { session.process.exitValue() }.getOrNull()
-                        if (exitInfo != null && exitInfo.termSignal != 0 && session.error == null) {
-                            session.error = "signal:${exitInfo.termSignal}"
+                        // The helper may exit successfully on a broken pipe without reporting the shell status.
+                        if (exitInfo == null && systemShell != null) {
+                            session.error = "ptyDisconnected"
+                        } else {
+                            session.exitCode = exitInfo?.exitCode ?: runCatching { session.process.exitValue() }.getOrNull()
+                            if (exitInfo != null && exitInfo.termSignal != 0) session.error = "signal:${exitInfo.termSignal}"
                         }
                         shouldEmit = true
                     } else {

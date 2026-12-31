@@ -87,6 +87,24 @@ class DirectLaunchTest {
         assertFalse(pref(false).enabled)
     }
 
+    @Test fun wrapperDefaultsRespectAvailabilitySavedChoicesAndOlderDirectInstallations() {
+        fun pref(saved: Boolean? = null, available: Boolean = true, direct: Boolean = false) =
+            DirectLaunch.wrapperPreference(saved, available, direct, null, "r1")
+        assertTrue(pref().enabled)
+        assertEquals(false, pref(available = false).saved)
+        assertFalse(pref(direct = true).enabled)
+        assertFalse(pref(saved = false).enabled)
+        assertTrue(pref(saved = true).enabled)
+    }
+
+    @Test fun defaultWrapperRetriesOnlyOnANewRuntimeOrAfterReEnabling() {
+        val failed = DirectLaunch.wrapperPreference(null, true, false, "r1", "r1")
+        assertTrue(failed.requested)
+        assertFalse(failed.enabled)
+        assertTrue(failed.copy(runtime = "r2").enabled)
+        assertTrue(failed.copy(failedRuntime = null).enabled)
+    }
+
     @Test fun aFailedDirectLaunchHoldsOnlyForTheRuntimeItFailedWith() {
         val failed = DirectLaunch.Preference(saved = true, available = true, failedRuntime = "r1", runtime = "r1")
         assertTrue(failed.requested)
@@ -128,6 +146,30 @@ class DirectLaunchTest {
         assertFalse(DirectLaunch.mounts(listOf("proot", "-b", "/dev", "-b", "/proc"), "/runtime").any { it.guest == "/sdcard" })
         assertThrows(IllegalArgumentException::class.java) { DirectLaunch.mounts(listOf("proot", "-b", "/:/"), "/runtime") }
         assertThrows(IllegalStateException::class.java) { DirectLaunch.mounts(listOf("proot", "-b"), "/runtime") }
+    }
+
+    @Test fun oldKernelUsesCompatibleProotStopsAndLeavesGuestArgumentsAlone() {
+        val guest = listOf("/usr/bin/env", "-i", "/bin/sh", "-c", "echo", "-b", "/apex")
+        val prefix = listOf("proot", "-b", "/system")
+        val argv = prefix + listOf("-b", "/apex") + guest
+        for ((kernel, noSeccomp) in listOf(
+            "3.18.120-g3c7026e" to "1", "4.4" to "1", "4.4.153-perf+" to "1",
+            "4.4-perf" to "1", "3.18+" to "1", "3.180" to null,
+            "4.40.0" to null, "4.14.190" to null, "6.1.75-android14" to null,
+        )) {
+            val command = argv.toMutableList()
+            val env = mutableMapOf<String, String>()
+            DirectLaunch.prepareProotHost(command, env, kernel, hasApex = false)
+            assertEquals(kernel, noSeccomp, env["PROOT_NO_SECCOMP"])
+            assertEquals(prefix + guest, command)
+        }
+        val modern = argv.toMutableList()
+        DirectLaunch.prepareProotHost(modern, mutableMapOf(), "6.1.75", hasApex = true)
+        assertEquals(argv, modern)
+        val retryEnv = mutableMapOf<String, String>()
+        DirectLaunch.prepareProotHost(modern, retryEnv, "4.14.190", hasApex = true, knownTraceFailure = true)
+        assertEquals("1", retryEnv["PROOT_NO_SECCOMP"])
+        assertEquals(argv, modern)
     }
 
     @Test fun freshDefaultRemovesOnlyTheExactLegacyAliasBeforeGuestArguments() {

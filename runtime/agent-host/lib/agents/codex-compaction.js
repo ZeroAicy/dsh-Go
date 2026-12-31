@@ -97,7 +97,7 @@ export class CodexCompaction {
     const { enabled, compactAt, stopAt, forceStop, autoResume } = this.#policy;
     if (!policy.enabled || !policy.autoResume || compactAt !== policy.compactAt) this.cancelResume();
     this.#policy = policy;
-    // Initial restore must keep a failed attempt fenced. An explicit policy
+    // A failed attempt pauses automatic retries across reopen. An explicit policy
     // change may release it, but cannot retract an RPC already in flight.
     const changed = enabled !== policy.enabled || compactAt !== policy.compactAt || stopAt !== policy.stopAt || forceStop !== policy.forceStop || autoResume !== policy.autoResume;
     if (this.#failed && (!this.#due || (changed && this.#current()))) {
@@ -143,8 +143,9 @@ export class CodexCompaction {
   }
 
   refusal() {
-    if (this.#failed && this.#due) return this.#en ? 'Run /compact before continuing.' : '请先运行 /compact 再继续。';
-    if (this.busy || (this.#due && !this.#live.activeTurn)) {
+    // Only reserve input for an actual stop/compaction or its scheduled idle check.
+    // A failed attempt keeps the count but must not lock out the next user turn.
+    if (this.busy || (this.#scheduled && this.#due && !this.#failed && !this.#live.activeTurn && this.#live.session.status === 'idle')) {
       return this.#en ? 'Wait for Codex to finish compacting.' : '请等待 Codex 完成上下文压缩。';
     }
   }
@@ -177,7 +178,7 @@ export class CodexCompaction {
       this.#compacting = false;
       this.#publish([{ type: 'compaction.end', ok: false, contextReplaced: false, time: Date.now() }]);
     }
-    this.#notice('Codex compaction failed. The reply count was kept. Retry with /compact.', 'Codex 压缩失败，计数已保留，可用 /compact 重试。', 'error');
+    this.#notice('Codex compaction failed. You can keep chatting or retry with /compact.', 'Codex 压缩失败，计数已保留。可继续发送消息，或用 /compact 重试。', 'error');
   }
 
   accept(batch) {

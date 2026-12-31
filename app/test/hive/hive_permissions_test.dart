@@ -18,6 +18,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'hive_sample.dart';
 
 class _HiveSocket extends StreamView<dynamic> implements WebSocket {
+  @override
+  Duration? pingInterval;
+
   _HiveSocket(_FakeHiveHost host) : this._(host, StreamController<dynamic>());
   _HiveSocket._(this.host, this.incoming) : super(incoming.stream);
 

@@ -12,8 +12,39 @@ import java.util.concurrent.TimeUnit
 fun main(args: Array<String>) {
     check(AndroidProcess.myUid() != 0)
     val case = args[1]
-    check(case in setOf("direct-ambient", "tawc-ambient", "direct-captured", "tawc-captured", "proot-links-ambient"))
-    val tawc = case.startsWith("tawc-")
+    if (case == "uproot-only") System.setProperty("os.version", "4.4-perf")
+    val (mode, reason) = when (case) {
+        "direct-ambient", "direct-captured" -> "direct" to null
+        "tawc-ambient", "tawc-captured" -> "tawcroot" to null
+        "proot-links-ambient" -> "proot" to null
+        "uproot-only", "both-enabled", "fresh-wrappers" -> "uproot" to null
+        "fresh-no-uproot", "uproot-off" -> "tawcroot" to null
+        "both-off" -> "proot" to null
+        "uproot-missing" -> "tawcroot" to UprootLaunch.NOT_BUNDLED
+        "uproot-failed" -> "tawcroot" to UprootLaunch.FAILED
+        "both-failed" -> "proot" to TawcrootLaunch.FAILED
+        "uproot-failed-alone" -> "proot" to UprootLaunch.FAILED
+        else -> error(case)
+    }
+    val direct = case.startsWith("direct-")
+    val tawc = DirectLaunch.wrapperPreference(
+        saved = when (case) {
+            "uproot-only", "uproot-failed-alone", "both-off", "proot-links-ambient" -> false
+            "both-enabled" -> true
+            else -> null
+        },
+        available = true, direct = direct,
+        failedRuntime = if (case == "both-failed") "v1" else null, runtime = "v1",
+    )
+    val uproot = DirectLaunch.wrapperPreference(
+        saved = when {
+            case.startsWith("tawc-") || case in setOf("uproot-off", "both-off", "proot-links-ambient") -> false
+            case in setOf("uproot-missing", "uproot-only", "both-enabled") -> true
+            else -> null
+        },
+        available = case !in setOf("uproot-missing", "fresh-no-uproot"), direct = direct,
+        failedRuntime = if ("failed" in case) "v1" else null, runtime = "v1",
+    )
     val captured = case.endsWith("-captured")
     val links = case == "proot-links-ambient"
     val base = Files.createTempDirectory(File(args[0]).toPath(), "observation-").toFile()
@@ -23,12 +54,13 @@ fun main(args: Array<String>) {
     val marker = File(base, "launched.txt")
     fun executable(file: File) {
         file.parentFile.mkdirs()
-        file.writeText("#!/bin/sh\nprintf 'started\\n' >> '${marker.path}'\n")
+        file.writeText("#!/bin/sh\necho '${file.name}' >> '${marker.path}'\n")
         check(file.setExecutable(true, true))
     }
     val context = Context(root)
     executable(File(context.applicationInfo.nativeLibraryDir, "libproot.so"))
     executable(File(context.applicationInfo.nativeLibraryDir, TawcrootLaunch.LIBRARY))
+    if (uproot.available) executable(File(context.applicationInfo.nativeLibraryDir, UprootLaunch.LIBRARY))
     executable(File(root, DirectLaunch.loaderPath("x86_64")))
     executable(File(root, "opt/node/bin/node"))
     for (name in listOf("preload.mjs", "dns.mjs", "modules.mjs", "native-addons.json")) {
@@ -45,14 +77,17 @@ fun main(args: Array<String>) {
     val binds = listOf("/dev", "/dev/urandom:/dev/random", "/proc", "/proc/self/fd:/dev/fd",
         "/proc/self/fd/0:/dev/stdin", "/proc/self/fd/1:/dev/stdout", "/proc/self/fd/2:/dev/stderr",
         "/sys", "{ROOTFS}/var/lib/dsh-app/empty:/sys/fs/selinux", "{ROOTFS}/var/lib/dsh-app/shm:/dev/shm",
-        "/system", "/apex")
+        "/data", "/linkerconfig", "/system", "/apex")
     val argv = listOf("{NATIVE_LIB_DIR}/libproot.so", "--kill-on-exit", "--link2symlink", "--sysvipc", "-L", "-0",
         "--rootfs={ROOTFS}", "--cwd=/root") + binds.flatMap { listOf("-b", it) } +
         listOf("/usr/bin/env", "-i", "{GUEST_ENV}", "/bin/sh", "-c",
             "echo \$\$ > /tmp/dsh-web.pid; exec /usr/local/bin/dsh web --host 127.0.0.1 --port {PORT} --no-open")
     val done = CountDownLatch(1)
+    val spawns = mutableListOf<Boolean>()
+    val logs = mutableListOf<String>()
     val runtime = DshProcess(context, RuntimeManifest(launchArgv = argv), root, object : DshProcess.Listener {
-        override fun onLog(line: String, stream: String, storageLine: String) { println(line) }
+        override fun onLog(line: String, stream: String, storageLine: String) { logs += line; println(line) }
+        override fun onSpawned(source: DshProcess) { spawns += source.launchDiagnostics.spawned }
         override fun onReady(source: DshProcess, baseUrl: String, token: String) {}
         override fun onStartupFailure(source: DshProcess) {}
         override fun onExit(source: DshProcess, code: Int, expected: Boolean) { check(code == 0); done.countDown() }
@@ -75,9 +110,11 @@ fun main(args: Array<String>) {
     try {
         if (captured) check(runtime.reapStrays(allowObservationGap = true).ownedRemaining)
         val failure = runCatching {
-            runtime.start(emptyMap(), directEngine = !tawc && !links, tawcEngine = tawc,
+            runtime.start(emptyMap(), directEngine = direct, tawcEngine = tawc.saved == true,
+                tawcFailed = tawc.failed, uprootPreference = uproot,
                 onLaunchMethod = { method = it })
         }.exceptionOrNull()
+        check(spawns == if (failure == null) listOf(true) else emptyList<Boolean>()) { "unexpected spawn marks: $spawns" }
         if (captured || links) {
             check(failure?.message == "runtime cleanup incomplete; stop the engine and retry") { "Unexpected failure: $failure" }
             check(!marker.exists() && method == null && child.isAlive)
@@ -85,8 +122,12 @@ fun main(args: Array<String>) {
         } else {
             check(failure == null) { "Ambient observation blocked launch: $failure" }
             check(done.await(12, TimeUnit.SECONDS) && runtime.awaitExit(1000))
-            check(marker.readLines() == listOf("started"))
-            check(method == !tawc && runtime.tawc == tawc && runtime.direct == !tawc)
+            val executable = if (mode == "direct") File(DirectLaunch.loaderPath("x86_64")).name else "lib$mode.so"
+            check(marker.readLines() == listOf(executable))
+            check(method == (mode == "direct"))
+            check(runtime.launchDiagnostics.selectedMode == mode)
+            if (mode == "uproot") check(logs.none { it.contains("PRoot: standard syscall tracing") })
+            check(runtime.launchDiagnostics.fallbackReason == reason)
             check(child.isAlive && Os.sentSignals == 0)
             check(!runtime.killStrays()) { "Incomplete observation was falsely reported complete" }
         }

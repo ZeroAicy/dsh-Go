@@ -1,6 +1,7 @@
 package io.github.ccch1mneyyy.dsh_app.root
 
 import android.content.ContextWrapper
+import io.github.ccch1mneyyy.dsh_app.phone.PhoneSystemShell
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -78,6 +79,19 @@ class RootPtyProtocolTest {
         assertEquals("34567890", String(ring.snapshot()))
         ring.append("abcdefghijkl".toByteArray())
         assertEquals("efghijkl", String(ring.snapshot()))
+    }
+
+    @Test fun mcpOutputPreservesSplitCharactersAndMarksTruncation() {
+        val ring = ByteRingBuffer()
+        val data = "中🌏".toByteArray()
+        ring.append(data, 0, 5)
+        assertEquals("中" to false, ring.drainText(true))
+        ring.append(data, 5, 2)
+        assertEquals("🌏" to false, ring.drainText(true))
+        val tail = "x".repeat(32767)
+        ring.append(("文" + tail).toByteArray())
+        assertEquals(tail to true, ring.drainText(false))
+        assertEquals("" to false, ring.drainText(false))
     }
 
     /** Thread-agnostic in-memory pipe (Java PipedInputStream breaks when reader threads switch). */
@@ -190,6 +204,74 @@ class RootPtyProtocolTest {
             return this
         }
         override fun isAlive(): Boolean = !destroyed.get() && stdinClosed.count > 0
+    }
+
+    @Test fun mcpTerminalIsTaskBoundAndDrainsEachReplyOnce() {
+        val helper = Files.createTempFile("libdsh-pty-", ".so").toFile().apply { setExecutable(true) }
+        val processes = CopyOnWriteArrayList<FakePtyProcess>()
+        val commands = CopyOnWriteArrayList<List<String>>()
+        val shells = SystemShellSessions(10655) { active ->
+            RootPtyManager(object : ContextWrapper(null) {}, active, { _, done -> done() }, { helper },
+                RootPtyManager.SystemShell(10655, helper.parentFile!!, helper.parentFile!!),
+                spawn = { command -> commands.add(command); FakePtyProcess(10655).also(processes::add) })
+        }
+        fun run(task: Long, action: String, command: String? = null) =
+            shells.execute(task, PhoneSystemShell.Request(action, command, 150)) { true }
+        try {
+            assertEquals(true, run(1, "open")["running"])
+            assertEquals("terminalAlreadyOpen", run(1, "open")["errorCode"])
+            assertEquals("terminalNotOpen", run(2, "read")["errorCode"])
+            assertEquals("echo hello\n", run(1, "write", "echo hello")["output"])
+            assertEquals("", run(1, "read")["output"])
+            assertEquals(false, run(1, "close")["running"])
+            assertTrue(processes.single().stdinClosed.await(2, TimeUnit.SECONDS))
+            run(1, "open")
+            processes.last().destroy()
+            val disconnected = run(1, "read")
+            assertEquals("ptyDisconnected", disconnected["errorCode"])
+            assertNull(disconnected["exitCode"])
+            assertEquals("timeout", run(1, "exec", "sleep 5")["errorCode"])
+            assertEquals(listOf("--command", "sleep 5"), commands.last().takeLast(2))
+            assertTrue(processes.last().stdinClosed.await(2, TimeUnit.SECONDS))
+            run(2, "open")
+            shells.cancel(2)
+            assertEquals("terminalNotOpen", run(2, "read")["errorCode"])
+            assertTrue(processes.last().stdinClosed.await(2, TimeUnit.SECONDS))
+        } finally { shells.cancelAll(); helper.delete() }
+    }
+
+    @Test fun appShellUsesOnlyItsOwnUidAndFixedShellWithoutSu() {
+        val helper = Files.createTempFile("libdsh-pty-", ".so").toFile().apply { setExecutable(true) }
+        val uid = AtomicInteger(0)
+        val home = helper.parentFile!!
+        val manager = RootPtyManager(
+            context = object : ContextWrapper(null) {},
+            isGateUnlocked = { true },
+            onEvent = { _, done -> done() },
+            helperFileProvider = { helper },
+            systemShell = RootPtyManager.SystemShell(10655, home, home),
+            spawn = { command ->
+                assertEquals(listOf(helper.path, "--shell", "/system/bin/sh", "--cwd", home.path,
+                    "--cols", "80", "--rows", "24"), command)
+                FakePtyProcess(uid.get())
+            },
+        )
+        try {
+            assertEquals(home.path, manager.environment()["cwd"])
+            assertEquals("/system/bin/sh", manager.shells().single()["path"])
+            for (other in listOf(0, 2000, 10656)) {
+                uid.set(other)
+                assertEquals("denied", assertThrows(RootPtyException::class.java) { manager.create("bad") }.code)
+            }
+            uid.set(10655)
+            val info = manager.create("app", shellPath = "/system/bin/su", cwd = "/data/local/tmp")
+            assertEquals("android@sh", info["title"])
+            assertEquals(home.path, info["cwd"])
+            assertTrue(manager.close("app"))
+        } finally {
+            manager.shutdown()
+            helper.delete()
+        }
     }
 
     @Test fun managerEnforcesGateUidZeroMaxPtysAndKillAllRevocation() {

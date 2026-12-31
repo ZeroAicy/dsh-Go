@@ -110,7 +110,7 @@ used under the MIT License with the author's permission.
 | 项目 | DS Bot，https://github.com/Fei2411/DeepSeek-Bot （基于提交 `1bebe82`） |
 | 版权人 | Copyright 2026 Fei2411 and the DS Bot contributors |
 | 许可 | Apache License 2.0 |
-| 用途 | 可交互回复（dsh-ui）的规范化、校验、上限、摘要、选择规则与图表刻度；DS Bot 客户端的配色与默认颜色 |
+| 用途 | 可交互回复（dsh-ui）的规范化、校验、上限、摘要、选择规则与图表刻度；DS Bot 客户端的配色、默认颜色、静态头像与默认角色 |
 
 以下文件均已修改，每个文件第二行起有 `Modified: …` 说明改动：
 
@@ -122,6 +122,7 @@ used under the MIT License with the author's permission.
 | `app/test/chat/dsh_ui/dsh_ui_model_test.dart` | `ds-bot/test/views.test.js` 的用例 |
 | `packages/dsh_client/lib/src/dsbot_api.dart` | `src/client/inks.js`（配色表）、`src/client/characters.js`（`fnv1a`、`defaultColor`） |
 | `app/android/.../runtime/GuestSetup.kt` | `ds-bot/src/host/tools.js`、`prompt.js`（`show_view` 说明与提示规则） |
+| `app/lib/ui/bots/bot_shapes.g.dart`、`packages/dsh_client/lib/src/dsbot_api.dart` | [DS Bot e818174](https://github.com/Fei-Craft/DS-Bot/blob/e818174f1d48b06150989ee21239c2ed5bf05e66/ds-bot/src/shared/characters.js)（Apache-2.0；角色轮廓转为绝对坐标、旧形状别名及 `defaultShape`） |
 | `app/lib/ui/bots/bot_mention.dart` | `ds-bot/src/shared/mentions.js`（「所有人」与地址判定等提及规则） |
 
 DS Bot 的 NOTICE 原文附在文末。
@@ -276,7 +277,7 @@ Libraries.dev metal-fx, translated to Flutter GLSL.
 | 版权人 | Copyright (c) 2023 LobeHub |
 | 许可 | MIT |
 | 用途 | 外部 Agent 的标志（主机面板「Agent 引擎」、自定义 Agent、换个 Agent 接着做、Agent 新对话页）；标志本身是各家的商标 |
-| 文件 | `app/assets/agents/` 下 8 张 PNG：取 `light/` 里的 `codex-color`、`claude-color`、`antigravity-color`、`gemini-color`、`qwen-color` 与单色的 `opencode`、`goose`、`pi`，裁边后按视觉大小缩放到 192×192（`codex-color` 自带的白色底板已去掉）；单色的三张只用透明度，App 按主题着色 |
+| 文件 | `app/assets/agents/` 下 9 张 PNG：取 `light/` 里的 `codex-color`、`claude-color`、`antigravity-color`、`gemini-color`、`qwen-color`、`minimax-color` 与单色的 `opencode`、`goose`、`pi`，裁边后按视觉大小缩放到 192×192（`codex-color` 自带的白色底板已去掉）；单色的三张只用透明度，App 按主题着色 |
 
 ### jQuery 3.7.1（MIT）
 
@@ -433,9 +434,13 @@ Libraries.dev metal-fx, translated to Flutter GLSL.
 | Node.js（Windows 桌面版随包的 `data/node/node.exe`，由 tooling/build-desktop.ps1 从 nodejs.org 下载并核对 SHA-256） | 22 LTS（版本与哈希固定在脚本里） | MIT 及其捆绑组件的许可 | Node.js contributors | 桌面版的主机（`runtime/agent-host`）用它运行 |
 | Microsoft Visual C++ Redistributable（Windows 桌面版 Profile/Release 随包的 VC143 CRT DLL：`msvcp140*.dll`、`vcruntime140*.dll`、`concrt140.dll`，由 `app/windows/CMakeLists.txt` 通过 CMake `InstallRequiredSystemLibraries` 从构建机 Visual Studio Redist 目录收集） | 随构建机 MSVC v143 工具集（VS 2022） | [Microsoft Visual Studio 可再分发代码条款](https://learn.microsoft.com/visualstudio/releases/2022/redistribution)（Microsoft 免费分发的运行时二进制，非开源） | Microsoft Corporation | 桌面版 `dsh_go.exe` 与各 Windows 原生插件 DLL 的 C++ 运行时，免预装 VC++ Redistributable |
 
+### uProot 0.3.4 (Mozilla Public License Version 2.0)
+
+ARM64 可选启动器 `libuproot.so` 由 `runtime/uproot/build.py` 从 [wahyuzero/uproot](https://github.com/wahyuzero/uproot/tree/05236e615678963d08c294751d7243b519a2c92d) 编译，应用 `runtime/uproot/android-stack.diff` 修正程序头、Android 主线程栈信息和 OpenJDK 创建子进程时的文件描述符处理。随库在 APK 的 `assets/uproot/` 提供源码归档 `source.tgz`、补丁 `android-stack.diff` 和许可全文 `LICENSE`。
+
 ### tawcroot（tawc，MIT）
 
-「tawcroot 加速启动」用的 `libtawcroot.so`，由 `runtime/tawcroot/build.py` 从 [tawc](https://github.com/wmww/tawc) 固定提交 `a49a4075228f4801dadc1eee584aed33fe8ea4ce`（源码归档 SHA-256 `74487243bde86c303e786e79cd4a13e98c3279cae4ab7725dcf5fa51c0b530c1`）的 `tawcroot/src`、`tawcroot/include` 编译；编译前打上本地覆片 `runtime/tawcroot/bind-aware-oracle.diff`（修复经手机存储快捷链接访问子路径误报 EACCES）、`runtime/tawcroot/shm-bind-precedence.diff`（显式 `/dev/shm` 绑定优先，保留跨进程共享语义）及 `runtime/tawcroot/proc-exe-follow.diff`（跟随自身 proc exe 时与读链接指向同一文件，修复 Bionic realpath 和 `$ORIGIN` 库搜索），其余是上游原样。tawc 的 README 写明 `deps/` 以外的代码都是 MIT（[LICENSE.MIT](https://github.com/wmww/tawc/blob/a49a4075228f4801dadc1eee584aed33fe8ea4ce/LICENSE.MIT)）；整个项目因 `deps/` 里的 GPLv3 代码按 GPLv3 发布，那部分我们不编译、不分发。
+「tawcroot 加速启动」用的 `libtawcroot.so`，由 `runtime/tawcroot/build.py` 从 [tawc](https://github.com/wmww/tawc) 固定提交 `a49a4075228f4801dadc1eee584aed33fe8ea4ce`（源码归档 SHA-256 `74487243bde86c303e786e79cd4a13e98c3279cae4ab7725dcf5fa51c0b530c1`）的 `tawcroot/src`、`tawcroot/include` 编译；编译前打上本地覆片 `runtime/tawcroot/bind-aware-oracle.diff`（修复经手机存储快捷链接访问子路径误报 EACCES）、`runtime/tawcroot/shm-bind-precedence.diff`（显式 `/dev/shm` 绑定优先，保留跨进程共享语义）、`runtime/tawcroot/proc-exe-follow.diff`（跟随自身 proc exe 时与读链接指向同一文件，修复 Bionic realpath 和 `$ORIGIN` 库搜索）及 `runtime/tawcroot/android-stack.diff`（使 Bionic 读取的主线程初始栈指针和映射与实际运行的 Android ELF 一致），其余是上游原样。tawc 的 README 写明 `deps/` 以外的代码都是 MIT（[LICENSE.MIT](https://github.com/wmww/tawc/blob/a49a4075228f4801dadc1eee584aed33fe8ea4ce/LICENSE.MIT)）；整个项目因 `deps/` 里的 GPLv3 代码按 GPLv3 发布，那部分我们不编译、不分发。
 
 - 版权：Copyright (c) 2026 Sophie Winter
 - 许可：MIT（全文见文末「MIT License」），App 内「开源许可」页的 `tawcroot (tawc)` 条目附全文
@@ -507,7 +512,7 @@ APK 内置的 Linux 运行时由 `runtime/build-runtime.sh` 构建，以下组�
 
 | 组件 | 版本 | 来源 | 许可 |
 |---|---|---|---|
-| proot | 5.1.107.105 | Termux（源码 https://github.com/termux/proot） | GPL-2.0（`licenses/proot-COPYING.txt`） |
+| proot | 5.1.107.106 | Termux（源码 https://github.com/termux/proot） | GPL-2.0（`licenses/proot-COPYING.txt`） |
 | libtalloc | 2.6.0 | Termux | LGPL-3.0-or-later（`licenses/libtalloc-notice.txt`） |
 | libandroid-shmem | 0.7 | Termux | BSD-3-Clause（`licenses/libandroid-shmem-copyright.txt`） |
 | Ubuntu Base 与软件包（tzdata、ca-certificates、git 及依赖） | 24.04.5 | Canonical / Ubuntu | 各包自带，见 `/usr/share/doc/` |
@@ -516,7 +521,7 @@ APK 内置的 Linux 运行时由 `runtime/build-runtime.sh` 构建，以下组�
 | pnpm | 11.28.5 | npm | MIT |
 | DeepSeek Harness 主包（`@deepseek-ai/dsh`） | 0.3.0-rc.2 | npm | MIT；构建补丁集合由 `runtime/patches/pins.json` 决定 |
 
-GPL / LGPL 组件的对应源码：proot、libtalloc、libandroid-shmem 的二进制取自 Termux 官方 apt 仓库（https://packages.termux.dev/apt/termux-main ），`runtime/build-runtime.sh` 固定了每个 .deb 的 SHA-256。源码分别在 https://github.com/termux/proot （tag `v5.1.107.105`，构建时一并下载并核对哈希）、https://www.samba.org/ftp/talloc/ （2.6.0）、https://github.com/termux/libandroid-shmem （0.7）；Termux 的构建配方在 https://github.com/termux/termux-packages 。本项目对这三个二进制的修改只有上面说的 DT_NEEDED / DT_SONAME 改名。
+GPL / LGPL 组件的对应源码：proot、libtalloc、libandroid-shmem 的二进制取自 Termux 官方 apt 仓库（https://packages.termux.dev/apt/termux-main ），`runtime/build-runtime.sh` 固定了每个 .deb 的 SHA-256。源码分别在 https://github.com/termux/proot （tag `v5.1.107.106`，构建时一并下载并核对哈希）、https://www.samba.org/ftp/talloc/ （2.6.0）、https://github.com/termux/libandroid-shmem （0.7）；Termux 的构建配方在 https://github.com/termux/termux-packages 。本项目对这三个二进制的修改只有上面说的 DT_NEEDED / DT_SONAME 改名。
 
 ### npm 传递依赖与发行核验
 

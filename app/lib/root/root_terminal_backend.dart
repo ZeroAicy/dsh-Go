@@ -1,4 +1,4 @@
-// The interactive UID 0 terminals of `RootPtyManager.kt` behind the same
+// The interactive Android terminals of `RootPtyManager.kt` behind the same
 // [TerminalBackend] seam as a Host's terminals, so `TerminalPage` and xterm
 // work unchanged. Native frames are rewritten into the Host's attach frames
 // (`snapshot` / `output` / `state` / `ack`) and checked by [TerminalAttachment].
@@ -14,21 +14,34 @@ import 'root_channel.dart';
 
 /// Where a session id goes: the phone's own Root terminals, never a Host's.
 const rootTerminalOwner = '@android-root';
+const systemTerminalOwner = '@android-system';
+
+bool isLocalTerminal(String owner) => owner == systemTerminalOwner || owner == rootTerminalOwner;
 
 /// Native PTY codes as the terminal workspace reads them.
-Object rootTerminalError(Object error) => switch (error) {
-  PlatformException(code: 'maxPtysReached') => const DshRemoteException('terminal/limit-reached', 'Root terminal limit'),
-  PlatformException(code: 'notFound' || 'terminalClosed') =>
-    const DshRemoteException('terminal/unavailable', 'Root terminal is gone'),
+Object _terminalError(PtyChannel channel, Object error) => switch (error) {
+  PlatformException(code: 'maxPtysReached') => const DshRemoteException('terminal/limit-reached', 'Terminal limit'),
+  PlatformException(code: 'notFound' || 'terminalClosed') => const DshRemoteException(
+    'terminal/unavailable',
+    'Terminal is gone',
+  ),
+  PlatformException(:final code) when channel is SystemPtyChannel => DshRemoteException(
+    'system-pty/$code',
+    'System terminal failed',
+  ),
+  MissingPluginException() when channel is SystemPtyChannel => const DshRemoteException(
+    'system-pty/nativeUnavailable',
+    'System terminal unavailable',
+  ),
   PlatformException(:final code) => DshRemoteException('root/$code', 'Root terminal failed'),
   MissingPluginException() => const DshRemoteException('root/nativeUnavailable', 'Root is unavailable'),
   _ => error,
 };
 
-class NativeRootTerminalBackend implements TerminalBackend {
-  NativeRootTerminalBackend(this.channel, {required this.supported});
+class NativePtyTerminalBackend implements TerminalBackend {
+  NativePtyTerminalBackend(this.channel, {required this.supported});
 
-  final RootChannel channel;
+  final PtyChannel channel;
 
   /// False once Root is locked (plugin off or removed, safe mode): nothing is
   /// listed or started, and the page says so instead of offering a new one.
@@ -46,31 +59,40 @@ class NativeRootTerminalBackend implements TerminalBackend {
     try {
       return await call();
     } on Object catch (error) {
-      throw rootTerminalError(error);
+      throw _terminalError(channel, error);
     }
   }
 
   @override
-  Future<TerminalEnvironment> environment() async =>
-      TerminalEnvironment.fromJson(await _call(channel.ptyEnvironment));
+  Future<TerminalEnvironment> environment() async => TerminalEnvironment.fromJson(await _call(channel.ptyEnvironment));
 
   @override
-  Future<List<TerminalShell>> shells() async => [for (final shell in await _call(channel.ptyShells)) ?TerminalShell.fromJson(shell)];
+  Future<List<TerminalShell>> shells() async => [
+    for (final shell in await _call(channel.ptyShells)) ?TerminalShell.fromJson(shell),
+  ];
 
   @override
-  Future<List<TerminalInfo>> list() async => [for (final info in await _call(channel.ptyList)) ?TerminalInfo.fromJson(info)];
+  Future<List<TerminalInfo>> list() async => [
+    for (final info in await _call(channel.ptyList)) ?TerminalInfo.fromJson(info),
+  ];
 
   @override
   Future<TerminalInfo> create(String id, {required int cols, required int rows, String? shellPath, String? cwd}) async {
     final info = await _call(() => channel.ptyCreate(id, cols: cols, rows: rows, shellPath: shellPath, cwd: cwd));
     return TerminalInfo.fromJson(info) ??
-        TerminalInfo(id: id, title: '', shell: TerminalShell(path: shellPath ?? '', name: ''), cols: cols, rows: rows);
+        TerminalInfo(
+          id: id,
+          title: '',
+          shell: TerminalShell(path: shellPath ?? '', name: ''),
+          cols: cols,
+          rows: rows,
+        );
   }
 
   @override
   Future<void> rename(String id, String title) async {
     if (!await _call(() => channel.ptyRename(id, title))) {
-      throw const DshRemoteException('root/renameFailed', 'Root terminal rename refused');
+      throw _terminalError(channel, PlatformException(code: 'renameFailed'));
     }
   }
 
@@ -89,7 +111,7 @@ class NativeRootTerminalBackend implements TerminalBackend {
           if (!out.isClosed) out.add(null);
         } on Object catch (error) {
           if (out.isClosed) return;
-          out.addError(rootTerminalError(error));
+          out.addError(_terminalError(channel, error));
           unawaited(out.close());
         }
       },
@@ -99,19 +121,19 @@ class NativeRootTerminalBackend implements TerminalBackend {
 
   @override
   TerminalAttachment attach(String id, TerminalEnvironment environment) {
-    final link = _RootAttachLink(channel, id);
+    final link = _PtyAttachLink(channel, id);
     return TerminalAttachment.over(items: link.items, send: link.send, cancel: link.cancel, environment: environment);
   }
 }
 
 /// One `ptyAttach`: events for [id] are buffered until the snapshot is known,
 /// so output that raced the attach reply is neither lost nor replayed.
-class _RootAttachLink {
-  _RootAttachLink(this.channel, this.id) {
+class _PtyAttachLink {
+  _PtyAttachLink(this.channel, this.id) {
     _items = StreamController<Object?>(onListen: _open, onCancel: cancel);
   }
 
-  final RootChannel channel;
+  final PtyChannel channel;
   final String id;
   late final StreamController<Object?> _items;
   StreamSubscription<Map<Object?, Object?>>? _events;
@@ -125,9 +147,8 @@ class _RootAttachLink {
 
   // PTY output is raw bytes; a code point may be split across batches.
   final _text = StringBuffer();
-  late final ByteConversionSink _utf8 = const Utf8Decoder(
-    allowMalformed: true,
-  ).startChunkedConversion(StringConversionSink.fromStringSink(_text));
+  late final ByteConversionSink _utf8 = const Utf8Decoder(allowMalformed: true)
+      .startChunkedConversion(StringConversionSink.fromStringSink(_text));
 
   Stream<Object?> get items => _items.stream;
 
@@ -163,7 +184,7 @@ class _RootAttachLink {
       }
       _early.clear();
     } on Object catch (error) {
-      _fail(rootTerminalError(error));
+      _fail(_terminalError(channel, error));
     }
   }
 
@@ -208,7 +229,7 @@ class _RootAttachLink {
         final ok = await call();
         if (!_closed) _items.add({'type': 'ack', 'sequence': sequence, if (!ok) 'refusal': 'not-running'});
       } on Object catch (error) {
-        _fail(rootTerminalError(error));
+        _fail(_terminalError(channel, error));
       }
     });
   }

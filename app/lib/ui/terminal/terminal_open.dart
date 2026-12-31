@@ -63,5 +63,5 @@ Future<void> openRootTerminal(BuildContext context, WidgetRef ref) async {
   final navigator = Navigator.of(context);
   final accepted = await confirmRisk(context, RiskNotices.rootTerminal);
   if (!accepted || !context.mounted || !ref.read(localRootUnlockedProvider)) return;
-  unawaited(navigator.push(TerminalPage.route(rootTerminalOwner)));
+  unawaited(navigator.push(MaterialPageRoute<void>(builder: (_) => const TerminalPage(sessionId: rootTerminalOwner))));
 }

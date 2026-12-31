@@ -1,7 +1,7 @@
-import 'dart:io' show Platform;
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+
+import '../../app_platform.dart';
 
 /// Registers the licences of the third-party code, assets and libraries that ship in the APK
 /// or HAP with [LicenseRegistry], so `showLicensePage` lists them. Call once in `main()` before
@@ -12,7 +12,7 @@ import 'package:flutter/services.dart';
 /// a copy, so the one-line source headers are not enough. Copyright holders and licences match
 /// THIRD_PARTY_NOTICES.md at the repository root; each package appears in exactly one entry.
 void registerThirdPartyLicenses({String? os}) {
-  final harmony = (os ?? Platform.operatingSystem) == 'ohos';
+  final harmony = (os ?? appOperatingSystem) == 'ohos';
   LicenseRegistry.addLicense(
     () => Stream<LicenseEntry>.fromIterable([..._copiedCode, ...harmony ? _inTheHap : _inTheApk, ..._iconsAndData]),
   );
@@ -79,6 +79,10 @@ const _inTheApk = <LicenseEntry>[
   // Speech models bundled as assets (app/android/app/src/main/assets/speech).
   LicenseEntryWithLineBreaks(<String>['Silero VAD'], _sileroMit),
   LicenseEntryWithLineBreaks(<String>['smart-turn'], _smartTurnBsd2),
+  LicenseEntryWithLineBreaks(<String>['uProot'], '''uProot 0.3.4 (Mozilla Public License Version 2.0)
+https://github.com/wahyuzero/uproot/tree/05236e615678963d08c294751d7243b519a2c92d
+When bundled, the source archive, local patch and license are in the APK under assets/uproot/
+(source.tgz, android-stack.diff and LICENSE).'''),
   // Native launcher built from source (runtime/tawcroot/build.py).
   LicenseEntryWithLineBreaks(<String>['tawcroot (tawc)'], _tawcMit),
   // flutter_webrtc's own MIT licence comes with its pub package; these are its NOTICE and

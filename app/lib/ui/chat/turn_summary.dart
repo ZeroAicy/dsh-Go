@@ -7,6 +7,7 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import '../../l10n/l10n.dart';
+import '../../state/artifacts.dart';
 import 'render/diff_view.dart';
 import 'tool_view.dart';
 
@@ -82,6 +83,14 @@ class ToolSummary {
   }
 }
 
+/// Match the tool-group count in the folded turn. A sandbox retry and
+/// ordinary phone-control outcomes are not faults.
+bool isToolFailure(ToolChatItem tool) {
+  if (tool.status != ToolStatus.failed) return false;
+  final view = _cachedView(tool);
+  return !view.sandboxBlocked && (view.phoneResult?.isFault ?? true);
+}
+
 /// 把一组工具调用数成 [ToolSummary]。
 ///
 /// - 文件类按路径去重(同一文件读三次算"读了 1 个文件");路径还没流完的按调用算;
@@ -97,7 +106,7 @@ ToolSummary summarizeTools(Iterable<ToolChatItem> tools) {
     total++;
     final view = _cachedView(tool);
     if (view.sandboxBlocked) continue;
-    if (tool.status == ToolStatus.failed && (view.phoneResult?.isFault ?? true)) failed++;
+    if (isToolFailure(tool)) failed++;
     final fileKey = _normalisePath(view.path) ?? '#${tool.callId}';
     // "改了 / 读了" claim it happened: a failed, refused or abandoned file
     // call shows up in the failure count (or nowhere), not as a file.
@@ -109,7 +118,12 @@ ToolSummary summarizeTools(Iterable<ToolChatItem> tools) {
       case ToolKind.command:
         commands++;
       case ToolKind.edit:
-        if (happened) edited.add(fileKey);
+        if (happened) {
+          if (view.patchFiles.isEmpty) edited.add(fileKey);
+          for (final file in view.patchFiles) {
+            edited.add(_normalisePath(file.path) ?? fileKey);
+          }
+        }
       case ToolKind.read:
         if (happened) read.add(fileKey);
       case ToolKind.search:
@@ -332,27 +346,29 @@ List<FileChange> _computeChanges(List<ToolChatItem> tools) {
       known.clear();
       continue;
     }
-    final view = _cachedView(tool);
-    final path = _normalisePath(view.path);
-    if (path == null) continue;
-    if (kind == ToolKind.read) {
-      if (view.readFresh() case final window?) {
-        known[path] = _KnownLines(window.firstLine, () => window.code.split('\n'));
+    final call = _cachedView(tool);
+    for (final view in call.patchFiles.isEmpty ? [call] : call.patchFiles) {
+      final path = _normalisePath(view.path);
+      if (path == null) continue;
+      if (kind == ToolKind.read) {
+        if (view.readFresh() case final window?) {
+          known[path] = _KnownLines(window.firstLine, () => window.code.split('\n'));
+        }
+        continue;
       }
-      continue;
+      if (kind != ToolKind.edit) continue;
+      final after = _writtenOf(view);
+      final change = _changeOf(view, known[path], after);
+      if (after != null) {
+        known[path] = _KnownLines(1, () => _contentLines(after()));
+      } else if (change != null && !change.tracked) {
+        known.remove(path);
+      }
+      if (change == null) continue;
+      byPath
+          .putIfAbsent(path, () => _FileAccumulator(view.path!, created: change.created))
+          .add(change.hunks, tool.callId);
     }
-    if (kind != ToolKind.edit) continue;
-    final after = _writtenOf(view);
-    final change = _changeOf(view, known[path], after);
-    if (after != null) {
-      known[path] = _KnownLines(1, () => _contentLines(after()));
-    } else if (change != null && !change.tracked) {
-      known.remove(path);
-    }
-    if (change == null) continue;
-    byPath
-        .putIfAbsent(path, () => _FileAccumulator(view.path!, created: change.created))
-        .add(change.hunks, tool.callId);
   }
   return [for (final acc in byPath.values) acc.build()];
 }
@@ -675,4 +691,41 @@ ToolView _cachedView(ToolChatItem tool) {
   _views[tool.callId] = view;
   if (_views.length > _maxCachedViews) _views.remove(_views.keys.first);
   return _itemViews[tool] = view;
+}
+
+/// Walk the transcript once. Only completed turns may offer files, and the
+/// workspace Host checks every read against the same live session.
+List<TurnArtifacts> agentReplyArtifacts(List<ChatItem> items, List<TurnTrace> turns, String root) {
+  final groups = <TurnArtifacts>[];
+  var cursor = 0;
+  for (final turn in turns) {
+    final end = turn.endSeq;
+    if (end == null) break;
+    final tools = <ToolChatItem>[];
+    var text = '';
+    while (cursor < items.length) {
+      final item = items[cursor];
+      final seq = switch (item) {
+        AssistantChatItem(:final seq) => seq,
+        ToolChatItem(:final seq) => seq,
+        _ => null,
+      };
+      if (seq != null && seq > end) break;
+      cursor++;
+      if (seq == null || seq < turn.startSeq) continue;
+      if (item is AssistantChatItem && !item.streaming && item.text.isNotEmpty) text = item.text;
+      if (item is ToolChatItem) tools.add(item);
+    }
+    final changes = fileChangesOf(tools);
+    final paths = workspaceReplyFiles(text, root, changed: changes.map((f) => f.path));
+    if (paths.isEmpty) continue;
+    groups.add(
+      TurnArtifacts(
+        turn: turn.turn,
+        endSeq: end,
+        files: [for (final path in paths) Artifact(path: path, origin: ArtifactOrigin.linked, turn: turn.turn)],
+      ),
+    );
+  }
+  return groups;
 }

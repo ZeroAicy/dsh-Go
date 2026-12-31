@@ -19,6 +19,10 @@ class RootPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler
     private lateinit var appContext: Context
     private lateinit var methodChannel: MethodChannel
     private lateinit var eventChannel: EventChannel
+    private lateinit var systemMethods: MethodChannel
+    private lateinit var systemEvents: EventChannel
+    private lateinit var systemPty: RootPtyManager
+    private var systemSink: EventChannel.EventSink? = null
     private val main = Handler(Looper.getMainLooper())
     private var io = Executors.newCachedThreadPool { r -> Thread(r, "dsh-root-plugin").apply { isDaemon = true } }
     private var eventSink: RootController.EventSink? = null
@@ -32,12 +36,38 @@ class RootPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler
         if (io.isShutdown) {
             io = Executors.newCachedThreadPool { r -> Thread(r, "dsh-root-plugin").apply { isDaemon = true } }
         }
+        systemPty = RootPtyManager(
+            appContext, { attached },
+            onEvent = { payload, done ->
+                if (!main.post({
+                    try {
+                        if (attached) systemSink?.success(payload)
+                    } finally {
+                        done()
+                    }
+                })) done()
+            },
+            systemShell = RootPtyManager.SystemShell(android.os.Process.myUid(), appContext.filesDir, appContext.cacheDir),
+        )
+        systemMethods = MethodChannel(binding.binaryMessenger, "dsh/system-pty").also {
+            it.setMethodCallHandler { call, result -> handlePty(systemPty, call, result) }
+        }
+        systemEvents = EventChannel(binding.binaryMessenger, "dsh/system-pty/events").also {
+            it.setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) { systemSink = events }
+                override fun onCancel(arguments: Any?) { systemSink = null }
+            })
+        }
         methodChannel = MethodChannel(binding.binaryMessenger, CHANNEL).also { it.setMethodCallHandler(this) }
         eventChannel = EventChannel(binding.binaryMessenger, EVENTS_CHANNEL).also { it.setStreamHandler(this) }
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         attached = false
+        systemMethods.setMethodCallHandler(null)
+        systemEvents.setStreamHandler(null)
+        systemSink = null
+        systemPty.shutdown()
         methodChannel.setMethodCallHandler(null)
         eventChannel.setStreamHandler(null)
         eventSink?.let { RootController.peek()?.removeSink(it) }
@@ -112,9 +142,15 @@ class RootPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler
                 }
             }
             "revokeAll" -> async(result) { controller.revokeAll() }
-            "ptyEnvironment" -> result.success(controller.pty.environment())
-            "ptyShells" -> async(result) { controller.pty.shells() }
-            "ptyList" -> async(result) { controller.pty.list() }
+            else -> handlePty(controller.pty, call, result)
+        }
+    }
+
+    private fun handlePty(pty: RootPtyManager, call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "ptyEnvironment" -> result.success(pty.environment())
+            "ptyShells" -> asyncPty(result) { pty.shells() }
+            "ptyList" -> asyncPty(result) { pty.list() }
             "ptyCreate" -> {
                 val args = call.arguments as? Map<*, *>
                 val id = args?.get("id") as? String
@@ -126,7 +162,7 @@ class RootPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler
                 val rows = asInt(args["rows"]) ?: 24
                 val shellPath = args["shellPath"] as? String
                 val cwd = args["cwd"] as? String
-                asyncPty(result) { controller.pty.create(id, cols, rows, shellPath, cwd) }
+                asyncPty(result) { pty.create(id, cols, rows, shellPath, cwd) }
             }
             "ptyRename" -> {
                 val args = call.arguments as? Map<*, *>
@@ -135,18 +171,18 @@ class RootPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler
                 if (id.isNullOrBlank() || title == null) {
                     result.error("invalidArguments", "Missing id or title", null)
                 } else {
-                    async(result) { controller.pty.rename(id, title) }
+                    asyncPty(result) { pty.rename(id, title) }
                 }
             }
             "ptyClose" -> {
                 val id = extractId(call.arguments)
                 if (id == null) result.error("invalidArguments", "Missing id", null)
-                else async(result) { controller.pty.close(id) }
+                else asyncPty(result) { pty.close(id) }
             }
             "ptyRetain" -> {
                 val id = extractId(call.arguments)
                 if (id == null) result.error("invalidArguments", "Missing id", null)
-                else async(result) { controller.pty.retain(id) }
+                else asyncPty(result) { pty.retain(id) }
             }
             "ptyWrite" -> {
                 val args = call.arguments as? Map<*, *>
@@ -160,7 +196,7 @@ class RootPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler
                 if (id.isNullOrBlank() || bytes == null) {
                     result.error("invalidArguments", "Missing id or data", null)
                 } else {
-                    async(result) { controller.pty.write(id, bytes) }
+                    asyncPty(result) { pty.write(id, bytes) }
                 }
             }
             "ptyResize" -> {
@@ -173,7 +209,7 @@ class RootPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler
                 if (id.isNullOrBlank() || cols == null || rows == null) {
                     result.error("invalidArguments", "Missing id, cols or rows", null)
                 } else {
-                    async(result) { controller.pty.resize(id, cols, rows, xpx, ypx) }
+                    asyncPty(result) { pty.resize(id, cols, rows, xpx, ypx) }
                 }
             }
             "ptySignal" -> {
@@ -183,20 +219,20 @@ class RootPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler
                 if (id.isNullOrBlank() || signal == null) {
                     result.error("invalidArguments", "Missing id or signal", null)
                 } else {
-                    async(result) { controller.pty.signal(id, signal) }
+                    asyncPty(result) { pty.signal(id, signal) }
                 }
             }
             "ptyAttach" -> {
                 val id = extractId(call.arguments)
                 if (id == null) result.error("invalidArguments", "Missing id", null)
-                else asyncPty(result) { controller.pty.attach(id) }
+                else asyncPty(result) { pty.attach(id) }
             }
             "ptyDetach" -> {
                 val args = call.arguments as? Map<*, *>
                 val id = extractId(call.arguments)
                 val attachmentId = args?.get("attachmentId") as? String
                 if (id == null) result.error("invalidArguments", "Missing id", null)
-                else async(result) { controller.pty.detach(id, attachmentId) }
+                else asyncPty(result) { pty.detach(id, attachmentId) }
             }
             else -> result.notImplemented()
         }

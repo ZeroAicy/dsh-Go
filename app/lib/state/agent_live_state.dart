@@ -65,7 +65,12 @@ Future<String?> setAgentHostSettings(
 /// Ends the sessions [keys] on the Host, or every one when [all] (each
 /// process stops; what was said stays, and a later message picks it up
 /// again). Null when they ended, else the first failure in a line.
-Future<String?> endAgentSessions(WidgetRef ref, Iterable<String> keys, {bool all = false}) async {
+Future<String?> endAgentSessions(
+  WidgetRef ref,
+  Iterable<String> keys, {
+  bool all = false,
+  Map<String, String>? instances,
+}) async {
   final connection = ref.read(agentBackendsConnectionProvider);
   if (connection == null) return '';
   final channel = connection.client.openAgentChannel();
@@ -81,7 +86,7 @@ Future<String?> endAgentSessions(WidgetRef ref, Iterable<String> keys, {bool all
     }
     for (final key in keys) {
       try {
-        await channel.close(key);
+        await channel.close(key, instanceId: instances?[key]);
       } on DshRemoteException catch (error) {
         // Already gone is what was asked for.
         if (error.code != 'agent-backends/not-live') failure ??= error.message;
@@ -93,7 +98,7 @@ Future<String?> endAgentSessions(WidgetRef ref, Iterable<String> keys, {bool all
     failure ??= error.message;
   } finally {
     unawaited(channel.dispose());
-    ref.invalidate(agentLiveProvider);
+    if (ref.context.mounted) ref.invalidate(agentLiveProvider);
   }
   return failure;
 }

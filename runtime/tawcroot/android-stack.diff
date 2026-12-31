@@ -1,0 +1,113 @@
+wmww/tawc a49a4075228f4801dadc1eee584aed33fe8ea4ce, MIT. Paths relative to tawcroot.
+Bionic reads the initial stack pointer and stack mapping after in-process exec.
+--- a/src/loader_exec.c
++++ b/src/loader_exec.c
+@@ -342,1 +342,2 @@
+-	uintptr_t entry   = bin_pl.entry;
++	uintptr_t entry   = bin_pl.entry;
++	int bionic = 0;
+@@ -349,1 +350,3 @@
+-			LOADER_FAIL(64);
++			LOADER_FAIL(64);
++		bionic = tawc_streq(interp_path, "/system/bin/linker64") ||
++		         tawc_streq(interp_path, "/apex/com.android.runtime/bin/linker64");
+@@ -451,1 +454,3 @@
+-	tawc_loader_jump(so.sp, entry);
++	extern uintptr_t tawcroot_bionic_sp;
++	tawcroot_bionic_sp = bionic ? so.sp : 0;
++	tawc_loader_jump(so.sp, entry);
+--- a/include/proc_shadow.h
++++ b/include/proc_shadow.h
+@@ -43,1 +43,2 @@
+-#define TAWCROOT_PROC_SHADOW_KIND_MAX    8
++#define TAWCROOT_PROC_SHADOW_SELF_STAT   9
++#define TAWCROOT_PROC_SHADOW_KIND_MAX    9
+--- a/src/proc_shadow.c
++++ b/src/proc_shadow.c
+@@ -13,1 +13,4 @@
+-#include "proc_shadow.h"
++#include "proc_shadow.h"
++#include "path_scratch.h"
++
++uintptr_t tawcroot_bionic_sp;
+@@ -359,1 +362,14 @@
+-	if (is_proc_self_maps(path))
++	if (tawcroot_bionic_sp) {
++		long tid;
++		const char *tail = strip_proc_pid_prefix(path, &tid);
++		if (tail && tawc_streq(tail, "stat") && (tid < 0 || tid == tawc_getpid())) {
++			/* task/<tid>/stat has its own counters and may name another process. */
++			for (const char *p = path + 6; p < tail - 1; ++p)
++				if (*p == '/') return TAWCROOT_PROC_SHADOW_NONE;
++			if (tawc_streq(path, "/proc/thread-self/stat") &&
++			    TAWC_RAW(TAWC_SYS_gettid, 0, 0, 0, 0, 0, 0) != tawc_getpid())
++				return TAWCROOT_PROC_SHADOW_NONE;
++			return TAWCROOT_PROC_SHADOW_SELF_STAT;
++		}
++	}
++	if (is_proc_self_maps(path))
+@@ -454,1 +470,26 @@
+-static long open_proc_maps_shadow(void)
++static long open_guest_stat(void)
++{
++	long fd = tawc_openat(AT_FDCWD, "/proc/self/stat", O_RDONLY | O_CLOEXEC, 0);
++	if (fd < 0) return fd;
++	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
++	char *buf = scratch->buf[0];
++	long len = tawc_read((int)fd, buf, TAWCROOT_PATH_SCRATCH_SIZE - 24);
++	tawc_close((int)fd);
++	if (len <= 0) return len < 0 ? len : TAWC_EFAULT;
++	long start = len;
++	while (start && buf[start - 1] != ')') --start;
++	if (!start) return TAWC_EFAULT;
++	for (int field = 3; field <= 28; ++field) {
++		while (start < len && buf[start] != ' ') ++start;
++		if (++start >= len) return TAWC_EFAULT;
++	}
++	long end = start;
++	while (end < len && buf[end] != ' ') ++end;
++	char value[24];
++	int digits = tawc_long_to_str(value, sizeof value, (long)tawcroot_bionic_sp);
++	memmove(buf + start + digits, buf + end, len - end);
++	memcpy(buf + start, value, digits);
++	return memfd_from_bytes("tawcroot-self-stat", buf, start + digits + len - end);
++}
++
++static long open_proc_maps_shadow(void)
+@@ -666,1 +707,3 @@
+-	case TAWCROOT_PROC_SHADOW_MAPS:
++	case TAWCROOT_PROC_SHADOW_SELF_STAT:
++		return open_guest_stat();
++	case TAWCROOT_PROC_SHADOW_MAPS:
+--- a/src/proc_rewrite.c
++++ b/src/proc_rewrite.c
+@@ -165,1 +165,13 @@
+-long tawcroot_proc_maps_rewrite(
++static uintptr_t map_address(const char **cursor, const char *end)
++{
++	uintptr_t value = 0;
++	while (*cursor < end) {
++		char digit = *(*cursor)++;
++		if (digit >= '0' && digit <= '9') value = value * 16 + digit - '0';
++		else if (digit >= 'a' && digit <= 'f') value = value * 16 + digit - 'a' + 10;
++		else break;
++	}
++	return value;
++}
++
++long tawcroot_proc_maps_rewrite(
+@@ -193,1 +205,13 @@
+-		int do_rewrite = (path_len > 0 && p[0] == '/');
++		extern uintptr_t tawcroot_bionic_sp;
++		if (tawcroot_bionic_sp) {
++			const char *cursor = line;
++			uintptr_t low = map_address(&cursor, line + line_len);
++			uintptr_t high = map_address(&cursor, line + line_len);
++			if (low <= tawcroot_bionic_sp && tawcroot_bionic_sp < high) {
++				p = " [stack]";
++				path_len = 8;
++			} else if (path_len == 7 && memcmp(p, "[stack]", 7) == 0) {
++				path_len = 0;
++			}
++		}
++		int do_rewrite = (path_len > 0 && p[0] == '/');

@@ -10,7 +10,8 @@
   "patches": [
     "bind-aware-oracle.diff",
     "shm-bind-precedence.diff",
-    "proc-exe-follow.diff"
+    "proc-exe-follow.diff",
+    "android-stack.diff"
   ],
   "cSources": [
     "src/main.c",

@@ -30,6 +30,32 @@ ChatTranscript _load(String path) {
 List<ToolChatItem> _tools(ChatTranscript t) => t.items.whereType<ToolChatItem>().toList();
 
 void main() {
+  test('one Codex patch keeps per-file changes, hunk order and the original call id', () {
+    final diff = {
+      'card': 'diff',
+      'diffs': [
+        {'path': 'a.dart', 'patch': '@@ -1 +1 @@\n-old\n+new\n@@ -9 +9 @@\n-last\n+changed'},
+        {'path': 'b.dart', 'oldText': null, 'newText': 'created\n'},
+        {'path': 'c.dart', 'oldText': 'removed', 'newText': ''},
+      ],
+    };
+    final transcript = AgentTranscript()..reset([
+      {'type': 'tool.call', 'seq': 1, 'name': 'apply_patch', 'callId': 'multi', 'presentation': diff},
+      {'type': 'tool.result', 'seq': 2, 'callId': 'multi', 'presentation': diff},
+    ]);
+    final tool = transcript.items.single as ToolChatItem;
+    final summary = summarizeTools([tool]);
+    expect((summary.total, summary.editedFiles), (1, 3));
+    final changes = fileChangesOf([tool]);
+    expect(changes.map((change) => change.path), ['a.dart', 'b.dart', 'c.dart']);
+    expect(changes.map((change) => change.lastCallId), everyElement('multi'));
+    expect(changes.first.hunks, hasLength(2));
+    expect(changes.first.patch, isNot(contains('created')));
+    expect((changes[1].created, changes[1].added, changes[1].removed), (true, 1, 0));
+    expect((changes.last.added, changes.last.removed), (0, 1));
+    expect(sessionChangesOf([tool]).map((e) => e.path), ['a.dart', 'b.dart', 'c.dart']);
+  });
+
   test('file changes reuse semantic inputs and ignore live drafts', () {
     final a = tool('cache-a', 'edit', {'file_path': 'a', 'old_string': 'a', 'new_string': 'b'});
     final b = tool('cache-b', 'edit', {'file_path': 'a', 'old_string': 'b', 'new_string': 'c'});

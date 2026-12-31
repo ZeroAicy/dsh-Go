@@ -102,9 +102,9 @@ class SendModeToolbar extends StatelessWidget {
     final quiet = colors.onSurfaceVariant;
     final items = [
       for (final (mode, icon, label, hint, color) in [
-        (SendMode.steer, AppIcons.steer, l10n.chatSteer, l10n.chatSteerHint, quiet),
+        (SendMode.steer, AppIcons.steer, l10n.chatSteer, l10n.chatSteerHint, primaryMode == SendMode.steer ? colors.primary : quiet),
         (SendMode.interrupt, AppIcons.interrupt, l10n.chatInterruptAndSend, l10n.chatInterruptHint, dsh.warning),
-        (SendMode.queue, AppIcons.queued, l10n.chatQueue, l10n.chatQueueHint, quiet),
+        (SendMode.queue, AppIcons.queued, l10n.chatQueue, l10n.chatQueueHint, primaryMode == SendMode.queue ? colors.primary : quiet),
       ])
         if (modes.contains(mode)) (mode.name, icon, label, hint, color, mode == primaryMode, () => onPick(mode)),
       if (onDictate case final onDictate?)

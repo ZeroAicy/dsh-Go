@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Build libdsh-pty.so (UID 0 PTY helper) for the Android APK.
+"""Build libdsh-pty.so (app and UID 0 PTY helper) for the Android APK.
 
 Compiles runtime/root-pty/dsh_pty.c with Android NDK clang into 16 KiB
 page-aligned PIE executables for arm64-v8a and x86_64.
 Output: runtime/out-root-pty/jniLibs/<abi>/libdsh-pty.so (+ manifest.json),
 picked up by app/android/app/build.gradle.kts. Without it the app still builds
-and unit tests run; interactive root PTY then reports ptyHelperNotBundled.
+and unit tests run; interactive PTY then reports ptyHelperNotBundled.
 """
 
 import argparse

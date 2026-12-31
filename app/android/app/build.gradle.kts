@@ -1,5 +1,6 @@
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
+import java.util.Base64
 import java.util.Properties
 
 plugins {
@@ -25,12 +26,18 @@ val hasWholeReleaseKey = listOf("storeFile", "keyAlias").all { !keyProps.getProp
 // Both install next to the released app with the same signing key.
 val sideBuild = providers.environmentVariable("DSH_SIDE_BUILD").orNull == "1"
 val runBuild = providers.environmentVariable("DSH_RUN_BUILD").orNull == "1"
+// Flutter passes each --dart-define as a separate base64 entry. Derive the
+// source sets and the runtime channel's answer from one decision.
+val dartDefines = providers.gradleProperty("dart-defines").orNull.orEmpty().split(',')
+fun dartFlag(name: String) = Base64.getEncoder().encodeToString("$name=true".toByteArray()) in dartDefines
+val remoteChat = dartFlag("DSH_REMOTE_CHAT")
+val remoteOnly = remoteChat || providers.environmentVariable("DSH_REMOTE_ONLY").orNull == "1" || dartFlag("DSH_REMOTE_ONLY")
 check(!(sideBuild && runBuild)) { "DSH_SIDE_BUILD and DSH_RUN_BUILD cannot both be 1" }
 val variantSuffix = when {
     runBuild -> ".run"
     sideBuild -> ".test"
     else -> ""
-}
+} + if (remoteChat) ".chat" else ""
 // Static shortcuts name their target package literally; side/run
 // resources get a copy naming their own, and run builds also get a distinct
 // warm amber adaptive-icon background (registered further down).
@@ -87,7 +94,8 @@ abstract class VariantResources : DefaultTask() {
 val runtimeOut = rootProject.file("../../runtime/out")
 // libtawcroot.so for the opt-in tawcroot launch method (runtime/tawcroot/build.py; missing = unavailable).
 val tawcrootOut = rootProject.file("../../runtime/out-tawcroot")
-// libdsh-pty.so for interactive UID 0 PTY sessions (runtime/root-pty/build.py; missing = unavailable).
+val uprootOut = rootProject.file("../../runtime/out-uproot")
+// libdsh-pty.so for interactive app and UID 0 PTY sessions (runtime/root-pty/build.py; missing = unavailable).
 val rootPtyOut = rootProject.file("../../runtime/out-root-pty")
 
 // versionCode is the build minute, same encoding as tooling/build_number.py:
@@ -119,9 +127,14 @@ android {
     }
 
     defaultConfig {
+        // The device suite uses the platform test libraries declared above.
+        testInstrumentationRunner = "android.test.InstrumentationTestRunner"
+        buildConfigField("boolean", "DSH_REMOTE_ONLY", remoteOnly.toString())
+        buildConfigField("boolean", "DSH_REMOTE_CHAT", remoteChat.toString())
         applicationId = "io.github.ccch1mneyyy.dsh_app"
         if (variantSuffix.isNotEmpty()) applicationIdSuffix = variantSuffix
         manifestPlaceholders["appLabel"] = when {
+            remoteChat -> "DSH Go Chat"
             runBuild -> "DSH Run"
             sideBuild -> "DSH Go 测试"
             else -> "DSH Go"
@@ -148,17 +161,37 @@ android {
     }
 
     sourceSets {
-        getByName("main") {
-            jniLibs.srcDir(File(tawcrootOut, "jniLibs"))
-            jniLibs.srcDir(File(rootPtyOut, "jniLibs"))
+        // Keep the ABI manifest (including the optional x64 renderer) independent.
+        // Debug/profile otherwise only repeat main's INTERNET permission.
+        if (remoteChat) {
+            matching { it.name in setOf("debug", "profile", "release") }.configureEach {
+                manifest.srcFile("src/remoteChat/AndroidManifest.xml")
+            }
+        }
+        // Some x86_64 Vulkan drivers corrupt embedded WebGL surfaces. Leave
+        // the engine default untouched on normal x64 builds and on arm64.
+        if (dartFlag("DSH_X64_SKIA")) {
+            getByName("x64").manifest.srcFile("src/x64/AndroidManifest.skia.xml")
         }
         getByName("arm64") {
             assets.srcDir(File(runtimeOut, "arm64-v8a/assets"))
+            assets.srcDir(File(uprootOut, "assets"))
+            jniLibs.srcDir(File(uprootOut, "jniLibs"))
             jniLibs.srcDir(File(runtimeOut, "arm64-v8a/jniLibs"))
         }
-        getByName("x64") {
-            assets.srcDir(File(runtimeOut, "x86_64/assets"))
-            jniLibs.srcDir(File(runtimeOut, "x86_64/jniLibs"))
+        if (!remoteOnly) {
+            getByName("main") {
+                jniLibs.srcDir(File(tawcrootOut, "jniLibs"))
+                jniLibs.srcDir(File(rootPtyOut, "jniLibs"))
+            }
+            getByName("arm64") {
+                assets.srcDir(File(runtimeOut, "arm64-v8a/assets"))
+                jniLibs.srcDir(File(runtimeOut, "arm64-v8a/jniLibs"))
+            }
+            getByName("x64") {
+                assets.srcDir(File(runtimeOut, "x86_64/assets"))
+                jniLibs.srcDir(File(runtimeOut, "x86_64/jniLibs"))
+            }
         }
     }
 
@@ -173,7 +206,7 @@ android {
             // Dart uses the Sherpa C API; the C++ wrapper has no app consumer.
             excludes += "lib/*/libsherpa-onnx-cxx-api.so"
             // Keep the Termux binaries byte-identical to runtime/out (their hashes are in the manifest).
-            keepDebugSymbols += listOf("**/libproot.so", "**/libproot-loader.so", "**/libtalloc.so", "**/libandroid-shmem.so", "**/libtawcroot.so", "**/libdsh-pty.so")
+            keepDebugSymbols += listOf("**/libproot.so", "**/libproot-loader.so", "**/libtalloc.so", "**/libandroid-shmem.so", "**/libtawcroot.so", "**/libuproot.so", "**/libdsh-pty.so")
         }
         // BouncyCastle's Picnic signature tables (1.2 MB compressed): nothing here registers the PQC provider.
         resources.excludes += listOf(

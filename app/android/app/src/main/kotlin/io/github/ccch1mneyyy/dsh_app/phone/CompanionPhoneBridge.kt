@@ -38,7 +38,7 @@ internal class CompanionPhoneBridge(
     // The native diagnostics tool explicitly requires an engine caller. This
     // text-only model cannot consume the image required by coordinate actions.
     private val tools = PhoneToolCatalog.tools.filter {
-        it.name != PhoneToolCatalog.DIAGNOSTICS && it.name != PhoneToolCatalog.TAP_XY
+        it.name != PhoneToolCatalog.DIAGNOSTICS && it.name != PhoneToolCatalog.TAP_XY && it.name != PhoneToolCatalog.SYSTEM_SHELL
     }.map {
         if (it.name == PhoneToolCatalog.SCREEN) PhoneToolCatalog.Tool(it.name,
             "读当前屏幕的文字和元素。编号只在本屏有效，background:true 读后台屏。无法核对目标就 handoff。", // l10n:keep agent tool catalog

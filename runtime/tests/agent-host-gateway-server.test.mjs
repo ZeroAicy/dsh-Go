@@ -192,7 +192,7 @@ test('Same-protocol Fast Path passthrough preserves headers, maps modelSlots, an
   }
 });
 
-test('Codex session affinity survives OpenAI gateway translation without copying private headers', async t => {
+test('Codex User-Agent and session affinity survive OpenAI gateway translation without copying private headers', async t => {
   const seen = [];
   const server = await startMockServer(async (req, res) => {
     seen.push({ headers: req.headers, body: await readJson(req) });
@@ -207,10 +207,11 @@ test('Codex session affinity survives OpenAI gateway translation without copying
   t.after(() => gw.close());
   await gw.ensureStarted();
   const ep = gw.endpointFor('codex');
+  const userAgent = 'dsh-tui/test-version (Linux; aarch64) unknown (dsh-tui; dev)';
   const send = async (key, headers = {}) => {
     const response = await fetch(`${ep.v1Url}/responses`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${ep.token}`, 'content-type': 'application/json', 'x-private': 'local', ...headers },
+      headers: { authorization: `Bearer ${ep.token}`, 'content-type': 'application/json', 'x-private': 'local', 'user-agent': userAgent, ...headers },
       body: JSON.stringify({ model: 'gpt-5.4', input: 'hi', prompt_cache_key: key }),
     });
     assert.equal(response.status, 200);
@@ -222,22 +223,128 @@ test('Codex session affinity survives OpenAI gateway translation without copying
   assert.match(id, /^[a-zA-Z0-9_-]{1,64}$/);
   assert.notEqual(id, 'chat-one');
   assert.equal(first.headers['x-private'], undefined);
+  assert.equal(first.headers['user-agent'], userAgent);
   assert.equal(first.body.prompt_cache_key, undefined);
   assert.equal((await send(undefined, { 'session-id': 'chat-one' })).headers['x-session-id'], id);
   assert.notEqual((await send('chat-two')).headers['x-session-id'], id);
   assert.equal((await send()).headers['x-session-id'], undefined);
   channel.id = 'two';
   assert.notEqual((await send('chat-one')).headers['x-session-id'], id);
-  channel.headers = { 'X-Session-Id': 'configured' };
+  channel.headers = { 'X-Session-Id': 'configured', 'User-Agent': 'configured-agent' };
   const configured = await send('chat-one');
+  assert.equal(configured.headers['user-agent'], 'configured-agent');
   assert.equal(configured.headers['x-session-id'], 'configured');
   assert.equal(configured.headers['session-id'], undefined);
   delete channel.headers;
   channel.endpoints = { responses: server.url };
   const direct = await send('native-key', { 'session-id': 'native-key' });
+  assert.equal(direct.headers['user-agent'], userAgent);
   assert.equal(direct.body.prompt_cache_key, 'native-key');
   assert.equal(direct.headers['session-id'], 'native-key');
 });
+
+test('Gemini signature replay stays on the original route, session and tool', async t => {
+  const channel = { id: 'one', endpoints: { gemini: 'https://one.invalid' }, models: ['gemini-a', 'gemini-b'] };
+  let sent;
+  const gw = createChannelGateway({
+    resolveRoute: backendId => ({ backendId, channel }),
+    fetchImpl: async (_url, init) => {
+      sent = JSON.parse(init.body);
+      const parts = sent.contents.length === 1
+        ? [{ functionCall: { id: 'same', name: 'read', args: {} }, thoughtSignature: 'opaque/one+' }]
+        : [{ text: 'ok' }];
+      return Response.json({ candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }] });
+    },
+  });
+  t.after(() => gw.close());
+  await gw.ensureStarted();
+  const messages = [{ role: 'user', content: 'read' }];
+  async function send({ backend = 'codex', model = 'gemini-a', session = 's1' } = {}) {
+    const ep = gw.endpointFor(backend);
+    const response = await fetch(ep.v1Url + '/chat/completions', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${ep.token}`, 'content-type': 'application/json', 'x-session-id': session },
+      body: JSON.stringify({ model, messages }),
+    });
+    assert.equal(response.status, 200);
+    const message = (await response.json()).choices[0].message;
+    if (messages.length === 1) messages.push(message, { role: 'tool', tool_call_id: 'same', content: 'ok' });
+    return sent.contents[1]?.parts[0].thoughtSignature;
+  }
+  await send();
+  assert.equal(await send(), 'opaque/one+');
+  assert.equal(await send({ backend: 'claude' }), undefined);
+  assert.equal(await send({ model: 'gemini-b' }), undefined);
+  assert.equal(await send({ session: 's2' }), undefined);
+  channel.id = 'two';
+  assert.equal(await send(), undefined);
+  channel.id = 'one';
+  channel.endpoints.gemini = 'https://two.invalid';
+  assert.equal(await send(), undefined);
+  channel.endpoints.gemini = 'https://one.invalid';
+  const call = messages[1].tool_calls[0];
+  call.function.name = 'list';
+  assert.equal(await send(), undefined);
+  call.function.name = 'read';
+  call.extra_content = { google: { thought_signature: 'other-origin' } };
+  assert.equal(await send(), undefined);
+  call.extra_content.google.thought_signature = 'opaque/one+';
+  assert.equal(await send(), 'opaque/one+');
+});
+
+for (const stream of [false, true]) {
+  test(`Google Chat ${stream ? 'SSE' : 'JSON'} replays only its signed parallel call on translated requests`, async t => {
+    const google = 'https://generativelanguage.googleapis.com/v1beta/openai/';
+    const channel = { id: 'chat', endpoints: { openai: google }, models: ['gemini-test'] };
+    const ids = ['one', 'two'];
+    const extra = { google: { thought_signature: 'opaque++/second==' } };
+    let sent;
+    const gw = createChannelGateway({
+      resolveRoute: () => ({ backendId: 'claude', channel }),
+      fetchImpl: async (_url, init) => {
+        sent = JSON.parse(init.body);
+        const calls = ids.map((id, index) => ({
+          id, index, type: 'function', function: { name: 'read', arguments: '{}' },
+        }));
+        if (!stream) {
+          calls[1].extra_content = extra;
+          return Response.json({ choices: [{ message: { role: 'assistant', tool_calls: calls }, finish_reason: 'tool_calls' }] });
+        }
+        const choices = [
+          { delta: { tool_calls: calls } },
+          { delta: { tool_calls: [{ index: 1, extra_content: extra }] } },
+          { delta: {}, finish_reason: 'tool_calls' },
+        ];
+        const body = choices.map(choice => `data: ${JSON.stringify({ choices: [choice] })}\n\n`).join('');
+        return new Response(body + 'data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+      },
+    });
+    t.after(() => gw.close());
+    await gw.ensureStarted();
+    const ep = gw.endpointFor('claude');
+    const messages = [{ role: 'user', content: 'look up two items' }];
+    async function send() {
+      const response = await fetch(ep.v1Url + '/messages', {
+        method: 'POST', headers: { 'x-api-key': ep.token, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'sonnet', stream, messages }),
+      });
+      assert.equal(response.status, 200);
+      const text = await response.text();
+      assert.match(text, /"id":"two"/);
+      assert.ok(!text.includes('thought_signature'), 'Anthropic clients do not receive Google metadata');
+      return sent.messages.find(m => m.role === 'assistant')?.tool_calls.map(c => c.extra_content);
+    }
+    await send();
+    messages.push(
+      { role: 'assistant', content: ids.map(id => ({ id, name: 'read', input: {}, type: 'tool_use' })) },
+      { role: 'user', content: ids.map(id => ({ tool_use_id: id, type: 'tool_result', content: 'ok' })) },
+    );
+    assert.deepEqual(await send(), [undefined, extra]);
+    channel.endpoints.openai = 'https://other.invalid/v1beta/openai';
+    assert.deepEqual(await send(), [undefined, undefined]);
+    assert.deepEqual(await send(), [undefined, undefined], 'other endpoints cannot seed Google signatures');
+  });
+}
 
 test('Cross-protocol E2E: Codex Responses SSE -> OpenAI Chat upstream with 2-turn previous_response_id LRU', async () => {
   const upstreamCalls = [];
@@ -1281,5 +1388,133 @@ test('Upstream SSE error and non-2xx responses strictly redact candidate.token b
   } finally {
     await gw.close();
     await leakyUpstream.close();
+  }
+});
+
+test('Codex models keep the Responses route and provider window metadata', async t => {
+  const urls = [];
+  const channel = { id: 'one', endpoints: { openai: 'https://other.invalid/v1', responses: 'https://codex.invalid/v1' } };
+  const gw = createChannelGateway({
+    resolveRoute: () => ({ backendId: 'codex', nativeProtocol: 'responses', token: 'upstream-key', channel }),
+    fetchImpl: async url => {
+      urls.push(String(url));
+      return Response.json({ data: [{ id: 'flash', context_window: 1000000, max_input_tokens: 900000 }] });
+    },
+  });
+  t.after(() => gw.close());
+  await gw.ensureStarted();
+  const ep = gw.endpointFor('codex');
+  const response = await fetch(`${ep.v1Url}/models`, { headers: { authorization: `Bearer ${ep.token}` } });
+  const body = await response.json();
+  assert.deepEqual(urls, ['https://codex.invalid/v1/models']);
+  assert.equal(body.data[0].context_window, 1000000);
+  assert.equal(body.data[0].max_input_tokens, 900000);
+});
+
+test('gateway preserves exact channel model ids before guessing a tier from the name', async t => {
+  const seen = [];
+  const channel = {
+    id: 'one', endpoints: { responses: 'https://codex.invalid/v1' },
+    models: ['partner/fast-coder', 'another/opus-special'],
+    modelSlots: { fast: 'fast-tier', opus: 'opus-tier', default: 'partner/fast-default' },
+  };
+  const gw = createChannelGateway({
+    resolveRoute: () => ({ backendId: 'codex', nativeProtocol: 'responses', token: 'fixture-key', channel }),
+    fetchImpl: async (_url, init) => {
+      seen.push(JSON.parse(init.body).model);
+      return Response.json({ id: 'r', output: [] });
+    },
+  });
+  t.after(() => gw.close());
+  await gw.ensureStarted();
+  const ep = gw.endpointFor('codex');
+  for (const model of [...channel.models, channel.modelSlots.default, 'claude-opus-5', 'fast']) {
+    const response = await fetch(`${ep.v1Url}/responses`, {
+      method: 'POST', headers: { authorization: `Bearer ${ep.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model, input: 'test' }),
+    });
+    assert.equal(response.status, 200);
+    await response.text();
+  }
+  assert.deepEqual(seen, [...channel.models, channel.modelSlots.default, 'opus-tier', 'fast-tier']);
+});
+
+test('#4549 translated Gemini calls include the required tool field on the DeepSeek endpoint with a model alias', async t => {
+  let sent;
+  const gw = createChannelGateway({
+    resolveRoute: backendId => ({ backendId, channel: {
+      id: 'fixture', endpoints: { openai: 'https://api.deepseek.com/v1' }, models: ['custom-deploy'],
+    } }),
+    fetchImpl: async (_url, init) => {
+      sent = JSON.parse(init.body);
+      return Response.json({ choices: [{ message: { content: 'done' } }] });
+    },
+  });
+  t.after(() => gw.close());
+  await gw.ensureStarted();
+  const ep = gw.endpointFor('acp:agy');
+  const result = await fetch(ep.rootUrl + '/v1beta/models/custom-deploy:generateContent', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': ep.token },
+    body: JSON.stringify({ contents: [
+      { role: 'model', parts: [{ functionCall: { id: 'invoke', name: 'lookup', args: {} } }] },
+      { role: 'model', parts: [{ functionResponse: { id: 'invoke', name: 'lookup', response: { result: 'found' } } }] },
+    ] }),
+  });
+  assert.equal(result.status, 200);
+  await result.json();
+  assert.equal(sent.messages[0].reasoning_content, '');
+  assert.equal(sent.messages[0].tool_calls[0].id, sent.messages[1].tool_call_id);
+  assert.equal(sent.messages[1].role, 'tool');
+});
+
+test('#4519 the gateway keeps custom input and the original namespace across JSON, SSE and history', async t => {
+  const seen = [];
+  const text = 'line one\nline "two"';
+  const gw = createChannelGateway({
+    resolveRoute: backendId => ({ backendId, channel: {
+      id: 'fixture', endpoints: { openai: 'https://fixture.invalid' }, models: ['model'],
+    } }),
+    fetchImpl: async (_url, init) => {
+      const request = JSON.parse(init.body);
+      seen.push(request);
+      if (!request.tool_choice) return Response.json({ choices: [{ message: { content: 'done' } }] });
+      const name = request.tool_choice.function.name;
+      const call = { index: 0, id: 'invoke', type: 'function', function: { name, arguments: JSON.stringify({ input: text }) } };
+      const message = { tool_calls: [call] };
+      if (!request.stream) return Response.json({ choices: [{ message }] });
+      const body = 'data: ' + JSON.stringify({ choices: [{ delta: message }] }) + '\n\ndata: [DONE]\n\n';
+      return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  t.after(() => gw.close());
+  await gw.ensureStarted();
+  const ep = gw.endpointFor('codex');
+  const send = body => fetch(ep.v1Url + '/responses', {
+    method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + ep.token },
+    body: JSON.stringify({ model: 'model', ...body }),
+  });
+  for (const stream of [false, true]) {
+    const result = await send({
+      input: [{ role: 'developer', type: 'additional_tools', tools: [
+        { type: 'namespace', name: 'tasks', tools: [{ type: 'custom', name: 'format' }] },
+      ] }, { role: 'user', content: 'format' }],
+      tool_choice: { type: 'custom', name: 'format', namespace: 'tasks' },
+      stream,
+    });
+    assert.equal(result.status, 200);
+    const reply = stream ? JSON.parse(parseSse(await result.text()).at(-1).data).response : await result.json();
+    assert.equal(reply.output[0].type, 'custom_tool_call');
+    assert.equal(reply.output[0].input, text);
+    assert.equal(reply.output[0].namespace, 'tasks');
+    const follow = await send({
+      previous_response_id: reply.id,
+      input: [{ type: 'custom_tool_call_output', call_id: 'invoke', output: 'formatted' }],
+    });
+    assert.equal(follow.status, 200);
+    await follow.json();
+    const messages = seen.at(-1).messages;
+    assert.equal(messages.at(-2).tool_calls[0].function.name, 'tasks__format');
+    assert.equal(JSON.parse(messages.at(-2).tool_calls[0].function.arguments).input, text);
+    assert.deepEqual(messages.at(-1), { role: 'tool', tool_call_id: 'invoke', content: 'formatted' });
   }
 });

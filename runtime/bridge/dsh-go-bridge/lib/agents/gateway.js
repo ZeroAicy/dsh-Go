@@ -53,6 +53,14 @@ const HOP_BY_HOP_HEADERS = new Set([
   'accept-encoding',
 ]);
 
+// These headers negotiate the unchanged Responses wire format, not Chat or
+// other translated protocols. Keep an explicit list to exclude local secrets.
+const CODEX_RESPONSES_HEADERS = [
+  'thread-id', 'x-client-request-id', 'x-codex-beta-features',
+  'x-codex-exclude', 'x-codex-exclude-stream-fields',
+  'x-codex-turn-metadata', 'x-codex-window-id',
+];
+
 const RETRYABLE_STATUSES = new Set([401, 403, 408, 429, 500, 502, 503, 504, 529]);
 
 const NON_RETRYABLE_400_RE = /context_length_exceeded|maximum context length|prompt is too long|too many tokens|invalid_request_error.*schema|json schema|content_policy|safety|blocked|previous_response_not_found/i;
@@ -235,11 +243,27 @@ function selectUpstreamProtocol(inboundProtocol, channel) {
   return null;
 }
 
+// The launch fingerprint and the actual probe must agree on the selected
+// upstream, including protocol fallback and endpoint normalization.
+function codexModelsRequest(channel, token) {
+  const chosen = selectUpstreamProtocol('responses', channel);
+  const url = chosen && upstreamModelsUrl(chosen.protocol, chosen.baseUrl);
+  if (!url) return null;
+  const { protocol, translated } = chosen;
+  const headers = buildUpstreamHeaders('codex', protocol, token, channel, {}, translated, false);
+  // The same URL can expose different limits by account or tenant. Compare
+  // the final, lowercased header names and values without retaining secrets.
+  const normalized = Object.keys(headers).sort().map(name => [name, headers[name].trim()]);
+  const headerDigest = createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
+  return { headers, target: { protocol, translated, url, headerDigest } };
+}
+
 function resolveTargetModel(requestedModel, channel, translated, { routeChanged = false } = {}) {
   const reqModel = typeof requestedModel === 'string' ? requestedModel.trim() : '';
   const slots = channel?.modelSlots && typeof channel.modelSlots === 'object' ? channel.modelSlots : null;
   const models = Array.isArray(channel?.models) ? channel.models : [];
 
+  if (reqModel && (models.includes(reqModel) || (slots && Object.values(slots).includes(reqModel)))) return reqModel;
   if (slots) {
     if (reqModel && typeof slots[reqModel] === 'string' && slots[reqModel].trim()) {
       return slots[reqModel].trim();
@@ -253,7 +277,6 @@ function resolveTargetModel(requestedModel, channel, translated, { routeChanged 
     }
   }
 
-  if (reqModel && models.includes(reqModel)) return reqModel;
   if (slots && typeof slots.default === 'string' && slots.default.trim()) return slots.default.trim();
   if ((!reqModel || translated || routeChanged) && models.length > 0) return models[0];
   return reqModel;
@@ -288,9 +311,32 @@ function gatewayCacheKey(from, to, channelId, body, headers) {
   return createHash('sha256').update(JSON.stringify([channelId, key])).digest('base64url');
 }
 
-function buildUpstreamHeaders(protocol, token, channel, inboundHeaders, translated, isPost) {
+// Tool IDs are local to a conversation. Keep one bounded LRU without sharing
+// replay metadata across upstream routes, even on a fallback or model remap.
+function scopedSignatures(cache, route) {
+  const scope = createHash('sha256').update(JSON.stringify(route)).digest('base64url');
+  const key = (id, name) => scope + JSON.stringify([id, name]);
+  return {
+    get: (id, name) => cache.get(key(id, name)),
+    set: (id, signature, name) => cache.set(key(id, name), signature),
+    delete: (id, name) => cache.delete(key(id, name)),
+  };
+}
+
+function buildUpstreamHeaders(backendKey, protocol, token, channel, inboundHeaders, translated, isPost) {
   const headers = {};
   if (isPost) headers['content-type'] = 'application/json';
+
+  if (backendKey === 'codex') {
+    for (const name of ['user-agent', 'originator', 'accept']) {
+      if (typeof inboundHeaders[name] === 'string') headers[name] = inboundHeaders[name];
+    }
+    if (!translated && protocol === 'responses') {
+      for (const name of CODEX_RESPONSES_HEADERS) {
+        if (typeof inboundHeaders[name] === 'string') headers[name] = inboundHeaders[name];
+      }
+    }
+  }
 
   if (!translated && protocol === 'anthropic' && inboundHeaders) {
     if (typeof inboundHeaders['anthropic-version'] === 'string') {
@@ -466,7 +512,7 @@ export function createChannelGateway({
   let loopbackToken = null;
 
   const responseStore = createLruCache(500);
-  const thoughtSignatureStore = createLruCache(1000);
+  const thoughtSignatures = createLruCache(1000);
   const cooldowns = new Map(); // `${backendKey}::${candidateId}` -> { until, failures, lastFailureAt }
   const routeStats = new Map(); // backendId -> stats object
   const slugToBackend = new Map();
@@ -619,11 +665,14 @@ export function createChannelGateway({
     for (let i = 0; i < candidates.length; i += 1) {
       if (downstreamSignal.aborted) return;
       const { cand, key } = candidates[i];
-      const chosen = selectUpstreamProtocol(parsed.protocol, cand.channel);
+      // Codex lists models on the same endpoint as its Responses calls. Both
+      // Responses and Chat use the OpenAI list shape, including optional limits.
+      const codex = route.backendId === 'codex' && parsed.protocol === 'openai';
+      const chosen = selectUpstreamProtocol(codex ? 'responses' : parsed.protocol, cand.channel);
       if (!chosen) continue;
       const url = upstreamModelsUrl(chosen.protocol, chosen.baseUrl);
       if (!url) continue;
-      const headers = buildUpstreamHeaders(chosen.protocol, cand.token, cand.channel, req.headers, chosen.translated, false);
+      const headers = buildUpstreamHeaders(backendKey, chosen.protocol, cand.token, cand.channel, req.headers, chosen.translated, false);
       const t0 = performance.now();
       const { promise, clearTtfb } = fetchWithTtfb(url, { method: 'GET', headers }, downstreamSignal);
       try {
@@ -637,7 +686,7 @@ export function createChannelGateway({
           let json;
           try { json = JSON.parse(text); } catch { json = null; }
           if (json !== null) {
-            if (!chosen.translated && parsed.protocol === chosen.protocol) {
+            if (parsed.protocol === chosen.protocol || (codex && chosen.protocol === 'responses')) {
               res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
               res.end(text);
               return;
@@ -702,7 +751,7 @@ export function createChannelGateway({
       const { routeChanged } = routeChangeState(backendKey, cand, route, i, body.model);
       const targetModel = resolveTargetModel(body.model, cand.channel, false, { routeChanged });
       const outBody = targetModel && targetModel !== body.model ? JSON.stringify({ ...body, model: targetModel }) : rawBody;
-      const headers = buildUpstreamHeaders('anthropic', cand.token, cand.channel, req.headers, false, true);
+      const headers = buildUpstreamHeaders(backendKey, 'anthropic', cand.token, cand.channel, req.headers, false, true);
       const t0 = performance.now();
       const { promise, clearTtfb } = fetchWithTtfb(url, { method: 'POST', headers, body: outBody }, downstreamSignal);
 
@@ -790,6 +839,17 @@ export function createChannelGateway({
       const url = upstreamInferenceUrl(upstreamProtocol, baseUrl, targetModel, isStream);
       if (!url) continue;
       const affinity = gatewayCacheKey(inboundProtocol, upstreamProtocol, cand.channel.id, parsedJson, req.headers);
+      const googleChat = upstreamProtocol === 'openai'
+        && url === 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
+      const signatureOptions = {};
+      if (translated && (upstreamProtocol === 'gemini' || googleChat)) {
+        const store = scopedSignatures(thoughtSignatures, [
+          backendKey, inboundProtocol, cand.channel.id, upstreamProtocol, normalizeBaseUrl(upstreamProtocol, baseUrl),
+          targetModel, req.headers['session-id'] ?? req.headers['x-session-id'] ?? parsedJson.prompt_cache_key,
+        ]);
+        if (googleChat) signatureOptions.googleChatSignatures = store;
+        else signatureOptions.thoughtSignatureStore = store;
+      }
 
       let omitStreamOptions = false;
       let legacyMaxTokens = false;
@@ -813,9 +873,10 @@ export function createChannelGateway({
               model: targetModel,
               stream: isStream,
               responseStore,
-              thoughtSignatureStore,
+              ...signatureOptions,
               omitStreamOptions,
               legacyMaxTokens,
+              deepseekChat: url.startsWith('https://api.deepseek.com/'),
               passReasoningEffort: Boolean(cand.channel?.passReasoningEffort),
             });
             ir = resObj.ir;
@@ -830,7 +891,7 @@ export function createChannelGateway({
           }
         }
 
-        const headers = buildUpstreamHeaders(upstreamProtocol, cand.token, cand.channel, req.headers, translated, true);
+        const headers = buildUpstreamHeaders(backendKey, upstreamProtocol, cand.token, cand.channel, req.headers, translated, true);
         if (affinity && headers['session-id'] === undefined && headers['x-session-id'] === undefined) {
           headers['session-id'] = affinity;
           headers['x-session-id'] = affinity;
@@ -939,7 +1000,8 @@ export function createChannelGateway({
           }
           const translatedResp = translateResponse(upstreamProtocol, inboundProtocol, upJson, {
             model: requestedModel || targetModel,
-            thoughtSignatureStore,
+            ...signatureOptions,
+            responseTools: ir?.responseTools,
             onResponsesCompleted,
           });
           return sendJson(res, 200, translatedResp);
@@ -962,7 +1024,9 @@ export function createChannelGateway({
         const translator = translated
           ? createStreamTranslator(upstreamProtocol, inboundProtocol, {
               model: requestedModel || targetModel,
-              thoughtSignatureStore,
+              ...signatureOptions,
+              responseTools: ir?.responseTools,
+              tools: ir?.tools,
               onResponsesCompleted,
               redactError: msg => redactSecrets(msg, secrets),
             })
@@ -1224,6 +1288,19 @@ export function createChannelGateway({
       slugToBackend.set(slug, backendId);
       const rootUrl = `http://127.0.0.1:${port}/gw/${slug}`;
       return { slug, token: loopbackToken, rootUrl, v1Url: `${rootUrl}/v1` };
+    },
+
+    // A startup catalog belongs to the selected provider. A fallback may
+    // serve the same slug with a different limit. Discovery must not change
+    // health or cooldowns used for actual inference requests.
+    codexModelsTarget: route => codexModelsRequest(route?.channel, route?.token)?.target ?? null,
+    async fetchCodexModels(_url, { signal }, onTarget) {
+      const route = await resolveRoute(backendSlugFor('codex'));
+      const request = codexModelsRequest(route?.channel, route?.token);
+      if (!request) return null;
+      const { headers, target } = request;
+      onTarget?.(target);
+      return fetchImpl(target.url, { method: 'GET', headers, signal, redirect: 'manual' });
     },
 
     status() {

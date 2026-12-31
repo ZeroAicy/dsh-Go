@@ -3,6 +3,7 @@
 
 import 'package:dsh_app/l10n/l10n.dart';
 import 'package:dsh_app/root/root_terminal_backend.dart';
+import 'package:dsh_app/state/android_features.dart';
 import 'package:dsh_app/state/terminal_state.dart';
 import 'package:dsh_app/ui/terminal/terminal_page.dart';
 import 'package:flutter/material.dart';
@@ -32,6 +33,35 @@ void main() {
     TerminalWorkspace.resizeSettle = Duration.zero;
   });
 
+  testWidgets('Android opens the local system shell even when the Host has no terminal', (tester) async {
+    final local = FakeTerminalBackend(terminals: [infoJson('app', title: 'android@sh')]);
+    usePhoneSurface(tester);
+    await tester.pumpWidget(
+      goldenApp(
+        brightness: Brightness.light,
+        overrides: [
+          operatingSystemProvider.overrideWithValue('android'),
+          terminalBackendProvider.overrideWith((ref, id) => id == systemTerminalOwner ? local : null),
+        ],
+        home: const TerminalPage(sessionId: 'offline'),
+      ),
+    );
+    await settleTerminal(tester);
+    await tester.tap(find.byKey(const ValueKey('terminal-system-shell')));
+    await settleTerminal(tester);
+    expect(find.text(appL10n.systemTerminalTitle), findsOneWidget);
+    expect(find.text('android@sh'), findsOneWidget);
+    expect(find.byKey(const ValueKey('root-terminal-badge')), findsNothing);
+    expect(find.byKey(const ValueKey('terminal-system-shell')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  test('chat and plugin input cannot address either local terminal', () {
+    for (final owner in [rootTerminalOwner, systemTerminalOwner]) {
+      expect(TerminalPage.chat(owner, input: 'echo test\n'), isNot(isA<TerminalPage>()));
+    }
+  });
+
   testWidgets('titled Root terminal with a ROOT badge', (tester) async {
     await _pumpRoot(tester, FakeTerminalBackend(terminals: [infoJson('t1', title: 'root@sh')]));
     expect(find.text(appL10n.rootTerminalTitle), findsOneWidget);
@@ -51,7 +81,10 @@ void main() {
   testWidgets('a revoked PTY frame ends the page with no reopen controls', (tester) async {
     final backend = FakeTerminalBackend(terminals: [infoJson('t1', title: 'root@sh')]);
     await _pumpRoot(tester, backend);
-    backend.attachOf('t1').state({...infoJson('t1', title: 'root@sh', state: 'exited'), 'error': 'revoked'}, writable: false);
+    backend.attachOf('t1').state({
+      ...infoJson('t1', title: 'root@sh', state: 'exited'),
+      'error': 'revoked',
+    }, writable: false);
     await settleTerminal(tester);
     expect(find.byKey(const ValueKey('root-terminal-revoked')), findsOneWidget);
     expect(find.byKey(const ValueKey('terminal-more')), findsNothing);
@@ -65,7 +98,9 @@ void main() {
     final sub = container.listen(terminalWorkspaceProvider(rootTerminalOwner), (_, _) {});
     addTearDown(sub.close);
     await pumpEventQueue();
-    await container.read(terminalWorkspaceProvider(rootTerminalOwner).notifier).newTerminal(shellPath: '/system/bin/sh');
+    await container
+        .read(terminalWorkspaceProvider(rootTerminalOwner).notifier)
+        .newTerminal(shellPath: '/system/bin/sh');
     await pumpEventQueue();
     final prefs = await SharedPreferences.getInstance();
     expect(prefs.getString('terminal.root.shell'), '/system/bin/sh');

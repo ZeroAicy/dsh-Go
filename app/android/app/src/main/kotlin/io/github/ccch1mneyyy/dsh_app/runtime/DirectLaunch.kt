@@ -26,19 +26,17 @@ object DirectLaunch {
     data class Selection(val direct: Boolean, val fallbackReason: String? = null)
     data class Mount(val host: String, val guest: String)
 
-    /**
-     * The saved launch method. [saved] is the user's explicit choice (null until they make one);
-     * [failedRuntime] the runtime version Direct last failed to launch with.
-     */
+    /** Direct is opt-in. For uProot and tawcroot, [wrapperPreference] resolves an unset switch. */
     data class Preference(val saved: Boolean?, val available: Boolean, val failedRuntime: String?, val runtime: String?) {
-        /** Off until the user turns it on: Android's seccomp filter kills glibc's loader on some
-         * phones (Android 16, x86_64), so Direct stays opt-in for now. */
-        val requested: Boolean get() = (saved ?: false) && available
-        /** Compatible launch until the runtime changes or the user turns Direct on again. */
+        val requested: Boolean get() = saved == true && available
+        /** A failure suppresses this launcher until the runtime changes or the user re-enables it. */
         val failed: Boolean get() = failedRuntime != null && failedRuntime == runtime
-        /** What the switch shows: whether the next normal start tries Direct. */
         val enabled: Boolean get() = requested && !failed
     }
+
+    /** Older Direct installations have no uProot key. Never let a new default override Direct. */
+    fun wrapperPreference(saved: Boolean?, available: Boolean, direct: Boolean, failedRuntime: String?, runtime: String?) =
+        Preference(!direct && (saved ?: available), available, failedRuntime, runtime)
 
     /** Only mounts in the final launch authorize a host path (not a fixed /sdcard allowlist). */
     fun mounts(argv: List<String>, root: String): List<Mount> {
@@ -67,6 +65,29 @@ object DirectLaunch {
         if (failed) return Selection(false, FAILED)
         val reason = compatibilityReason(rootfs)
         return Selection(reason == null, reason)
+    }
+
+    private val OLD_TRACE_KERNEL = Regex("""^(?:3\.18|4\.4)(?:[.+-]|$)""")
+
+    /** PRoot 5.1 on Linux 3.18 and 4.4 can misclassify the syscall stop order and abort in
+     * handle_tracee_event. Vendor backports can report a different kernel version.
+     * The variable belongs to the PRoot host, before the guest's env -i. */
+    internal fun prepareProotHost(
+        argv: MutableList<String>,
+        env: MutableMap<String, String>,
+        kernelRelease: String,
+        hasApex: Boolean,
+        knownTraceFailure: Boolean = false,
+    ) {
+        if (knownTraceFailure || OLD_TRACE_KERNEL.containsMatchIn(kernelRelease)) {
+            env["PROOT_NO_SECCOMP"] = "1"
+        }
+        if (!hasApex) {
+            val index = argv.indexOf("/apex")
+            if (index > 0 && index < argv.indexOf("/usr/bin/env") && argv[index - 1] == "-b") {
+                argv.subList(index - 1, index + 1).clear()
+            }
+        }
     }
 
     /** NODE_OPTIONS for a PRoot launch: the caller's flags (heap, DNS order) plus [PROOT_DNS]. */

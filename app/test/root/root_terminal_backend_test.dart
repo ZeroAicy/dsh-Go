@@ -1,4 +1,4 @@
-// NativeRootTerminalBackend: native PTY frames through the real
+// NativePtyTerminalBackend: native PTY frames through the real
 // TerminalAttachment checks (order, acks, UTF-8 across batches, revocation).
 
 import 'dart:async';
@@ -29,7 +29,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   late FakeRootChannel channel;
-  late NativeRootTerminalBackend backend;
+  late NativePtyTerminalBackend backend;
 
   setUp(() {
     channel = FakeRootChannel()
@@ -40,7 +40,7 @@ void main() {
         'info': ptyInfo('t1'),
         'writable': true,
       };
-    backend = NativeRootTerminalBackend(channel, supported: true);
+    backend = NativePtyTerminalBackend(channel, supported: true);
   });
 
   test('snapshot, then only this attachment\'s newer output; split code points join', () async {
@@ -114,7 +114,14 @@ void main() {
     attachment.frames.listen(frames.add, onDone: () => done = true);
     await pumpEventQueue();
     channel
-      ..emit({'kind': 'pty', 'type': 'state', 'id': 't1', 'info': ptyInfo('t1', state: 'exited', error: 'revoked'), 'writable': false, 'reason': 'revoked'})
+      ..emit({
+        'kind': 'pty',
+        'type': 'state',
+        'id': 't1',
+        'info': ptyInfo('t1', state: 'exited', error: 'revoked'),
+        'writable': false,
+        'reason': 'revoked',
+      })
       ..emit({'kind': 'pty', 'type': 'closed', 'id': 't1', 'reason': 'revoked'});
     await pumpEventQueue();
     final status = frames.whereType<TerminalStatus>().single;
@@ -143,6 +150,23 @@ void main() {
     );
   });
 
+  test('system terminal uses only the app channel with Root locked and no Host', () async {
+    const methods = MethodChannel('dsh/system-pty');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(methods, (call) async {
+      expect(call.method, 'ptyCreate');
+      return ptyInfo('app', title: 'android@sh');
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(methods, null));
+    for (final os in ['android', 'ios', 'ohos']) {
+      final c = ProviderContainer(overrides: [operatingSystemProvider.overrideWithValue(os)]);
+      addTearDown(c.dispose);
+      final local = c.read(terminalBackendProvider(systemTerminalOwner))!;
+      expect(local.supported, os == 'android');
+      if (local.supported) expect((await local.create('app', cols: 80, rows: 24)).title, 'android@sh');
+    }
+  });
+
   test('the backend for the Root owner exists only while Root is unlocked on Android', () async {
     ProviderContainer make(String os, bool unlocked) {
       final c = ProviderContainer(
@@ -166,6 +190,6 @@ void main() {
     expect(backendOf(make('android', true))?.supported, isTrue);
     expect(backendOf(make('android', false))?.supported, isFalse);
     expect(backendOf(make('linux', true))?.supported, isFalse);
-    expect(backendOf(make('android', true)), isA<NativeRootTerminalBackend>());
+    expect(backendOf(make('android', true)), isA<NativePtyTerminalBackend>());
   });
 }

@@ -149,6 +149,17 @@ class TawcrootBuildTests(unittest.TestCase):
         sources = dict(PROC_EXE_FIXTURES)
         sources["src/path.c"] = PATH_C + sources["src/path.c"]
         sources["src/syscalls_fs.c"] = SYSCALLS_FS_C
+        sources["src/loader_exec.c"] = (
+            "\tuintptr_t entry   = bin_pl.entry;\n\t\t\tLOADER_FAIL(64);\n\ttawc_loader_jump(so.sp, entry);\n"
+        )
+        sources["include/proc_shadow.h"] += "#define TAWCROOT_PROC_SHADOW_KIND_MAX    8\n"
+        sources["src/proc_shadow.c"] += (
+            '#include "proc_shadow.h"\n\tif (is_proc_self_maps(path))\n'
+            "static long open_proc_maps_shadow(void)\n\tcase TAWCROOT_PROC_SHADOW_MAPS:\n"
+        )
+        sources["src/proc_rewrite.c"] = (
+            "long tawcroot_proc_maps_rewrite(\n\t\tint do_rewrite = (path_len > 0 && p[0] == '/');\n"
+        )
         with zipfile.ZipFile(self.archive, "w") as zipped:
             for name in self.source["cSources"] + ["include/example.h", "include/proc_shadow.h"]:
                 zipped.writestr(prefix + "tawcroot/" + name, sources.get(name, "/* fixture */\n"))
@@ -171,6 +182,9 @@ class TawcrootBuildTests(unittest.TestCase):
             if "-c" in argv and argv[argv.index("-c") + 1] == "src/path.c":
                 compiled = (Path(kwargs["cwd"]) / "src/path.c").read_text()
                 self.assertIn("return TAWC_ENOENT;", compiled)
+            if "-c" in argv and argv[argv.index("-c") + 1] == "src/loader_exec.c":
+                compiled = (Path(kwargs["cwd"]) / "src/loader_exec.c").read_text()
+                self.assertIn("tawcroot_bionic_sp = bionic ? so.sp : 0;", compiled)
             out = Path(argv[argv.index("-o") + 1]) if "-o" in argv else None
             if out is not None and out.name == "libtawcroot.so":
                 abi = out.parent.name
@@ -263,7 +277,7 @@ class TawcrootBuildTests(unittest.TestCase):
                          {key: self.source[key] for key in ("repo", "commit", "archiveSha256")})
         self.assertEqual(manifest["schema"], 2)
         self.assertEqual(manifest["sourcePatches"], self.patches)
-        self.assertEqual(len(self.patches), 3)
+        self.assertEqual(len(self.patches), 4)
         before = (out / "manifest.json").read_bytes()
 
         def x64_wrong(abi):

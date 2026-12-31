@@ -15,13 +15,9 @@ export function withCodexSessions(bundle) {
   };
   replace('env, injectedEnvKeys: Object.keys(env), provider };', 'env, injectedEnvKeys: Object.keys(env), provider, overrides };');
   replace('async function prepareCodexRuntime(', codexResumeConfig.toString() + '\nasync function prepareCodexRuntime(');
-  replace('let locationKnown = true;\n    if (target.kind === "resume" && target.cwd === void 0) {',
-    'let locationKnown = true;\n    let resumeConfig;\n    if (target.kind === "resume" && (target.cwd === void 0 || launch.provider)) {');
-  replace('const recorded = str3(rec4(answer?.thread)?.cwd);',
-    'resumeConfig = codexResumeConfig(launch, answer?.thread?.modelProvider);\n        const recorded = target.cwd ?? str3(rec4(answer?.thread)?.cwd);');
-  replace('locationKnown = false;\n      }\n    }\n    let config;',
-    'locationKnown = target.cwd !== void 0;\n      }\n    }\n    let config;');
-  replace('channelModels,\n      codexHome:', 'channelModels,\n      resumeConfig,\n      codexHome:');
+  replace('const rolloutPath = str3((await metadata)?.path);',
+    'const rolloutPath = str3((await metadata)?.path);\n    const resumeConfig = codexResumeConfig(launch, (await metadata)?.modelProvider);');
+  replace('channelModels,\n      rolloutPath,', 'channelModels,\n      resumeConfig,\n      rolloutPath,');
   replace('const startOverrides = resolveCodexStartOptions(startPrefs,',
     'const threadOptions = (...args) => {\n    const options = resolveCodexStartOptions(...args);\n    if (deps.resumeConfig) options.config = { ...options.config, ...deps.resumeConfig };\n    return options;\n  };\n  const startOverrides = threadOptions(startPrefs,');
   replace('const resumeOverrides = () => resolveCodexStartOptions({', 'const resumeOverrides = () => threadOptions({');

@@ -129,7 +129,7 @@ Future<void> shareArtifact(BuildContext context, {required String sessionId, req
       sessionId: sessionId,
       artifact: artifact,
       card: content(),
-      refine: _artifactExtras(container.read(artifactFilesProvider), sessionId, artifact, content),
+      refine: _artifactExtras(container.read(artifactFilesFor(sessionId)), sessionId, artifact, content),
     ),
   );
 }

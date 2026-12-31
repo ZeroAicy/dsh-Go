@@ -172,7 +172,7 @@ owner 通过 WS 命令或 Remote `agentBackends/call` 发送 `{op:'settings'}`�
 
 `tokenLimit` 独立于次数开关。正的安全整数在新建或重新打开会话时传给 Codex 的 `model_auto_compact_token_limit`，`null` 清除覆盖并沿用 Codex 配置。旧配置缺少新增字段时使用默认值，旧客户端写入时省略的新增字段保留现值。旧主机不返回 `autoResume` 时客户端提示更新主机，写入未得到相同配置的回执时不视为成功。
 
-支持压缩的 Codex 会话在 `live` 列表、附着快照、`events` 帧与 `host.state` 中返回可选的 `codexReplies`。该值是自上次成功替换上下文后的累计模型回复数，含子代理用量增长，客户端直接替换显示值。字段缺失表示主机没有报告，0 表示尚未收到回复或已清零。压缩失败保留计数，可用 `/compact` 重试。
+支持压缩的 Codex 会话在 `live` 列表、附着快照、`events` 帧与 `host.state` 中返回可选的 `codexReplies`。该值是自上次成功替换上下文后的累计模型回复数，含子代理用量增长，客户端直接替换显示值。字段缺失表示主机没有报告，0 表示尚未收到回复或已清零。压缩失败保留计数并暂停自动重试，可继续发送或用 `/compact` 重试。停止或压缩仍在进行时继续拒收新输入。
 
 新开会话在容量检查前加载保存的设置；调低 `maxLive` 不直接终止已有忙会话，后续打开仍按现有容量与空闲淘汰规则处理。非零空闲阈值用于既有每 60 秒一次的回收扫描；有观察者、运行中或等待动作的会话不因此被回收。
 
@@ -276,8 +276,8 @@ HTTP `GET/HEAD /dsh-go/v1/agent-backends` 使用单个 `only` 查询值编码 JS
 | 后端 | 安装范围 | 版本 |
 |---|---|---|
 | Claude | agents 数据目录内的 Claude Agent SDK，沿用 npm/pnpm 选择 | vendor 公布的 SDK 版本 |
-| Codex | `npm install --global @openai/codex`，包含 optional 平台包 | 0.177.4 |
-| Pi | 同一次 npm global 安装 Pi 和 pi-acp | `@earendil-works/pi-coding-agent` 1.10.0、`pi-acp` 0.0.36 |
+| Codex | `npm install --global @openai/codex@latest`，包含 optional 平台包 | 安装时解析 npm 的 `latest` 标签，启动时不自动升级 |
+| Pi | 已有 Pi CLI 时标记 `needs-component`，只安装 pi-acp，否则同一次 npm global 安装 Pi 和 pi-acp | `@earendil-works/pi-coding-agent` 1.10.0、`pi-acp` 0.0.36 |
 | agy | Linux x64/arm64 上照官方 `install.sh` 装发布版，放到 `/usr/local/bin/agy` | `latest`（由发布清单决定） |
 
 全局 npm 沿用宿主 prefix、registry、HOME、PATH 和代理环境，不改写用户环境或认证配置。手机 rootfs 的 prefix 是 `/usr/local`，该目录已在启动 PATH；新增包与命令会跨 APK 引擎升级保留，完整重置 rootfs 仍会丢失。只有公共默认 registry 的明确下载失败允许一次 npmmirror 下载尝试；各包作用域的私有 registry、鉴权或 lifecycle 错误不切源。Codex 不省略 optional 依赖。
@@ -483,7 +483,7 @@ Claude 和 Codex 自己排队：回合进行中收到的 `followup` / `steer` �
 
 `open` / `attach` / `capabilities` 的能力里 `queues: true` 表示回合中发送的输入会排队而不是被拒；本主机上所有后端都为 true。旧主机没有这个字段，客户端按 false 处理。
 
-## 外部 Agent 会话控制：目标、子代理、MCP、改名
+## 外部 Agent 会话控制：目标、子代理、MCP、改名、分叉
 
 以下操作都只接受 live 会话的 `key`，后端会话没有对应能力时回 `unsupported`，参数不合规回 `bad-request`，都不重试。`capabilities`（以及 `open` / `attach` 快照）用布尔值标出哪些可用，客户端只在为 true 时显示对应控件；旧主机没有这些字段，按 false 处理。
 
@@ -495,6 +495,7 @@ Claude 和 Codex 自己排队：回合进行中收到的 `followup` / `steer` �
 | `context` | `{key,detail?:'summary'\|'full'}` | `{used,max?,categories,sections?,files?,skills?,tools?}` | `context`（已有） |
 | `mcp-reconnect` | `{key,server}` | `{}` | `mcpReconnect`（Claude 按名重连；Codex 重载全部服务器） |
 | `mcp-toggle` | `{key,server,enabled:boolean}` | `{}` | `mcpToggle`（Claude） |
+| `session-fork` | `{key}` | `{backendId,sessionId}` | `sessionFork` |
 | `rename` | `{key,title}` | `{}`；新标题由 `session.title` 事件报告 | `rename` |
 
 - `goal`：`objective` 去掉空白后不能为空，最长 64 KiB；`tokenBudget` 省略或为正整数。
@@ -503,7 +504,7 @@ Claude 和 Codex 自己排队：回合进行中收到的 `followup` / `steer` �
 - 上下文占用会自己推来，不用查：后端不发 `context.usage` 的（Claude），主机在主线每条回复后按该回复的用量补一条 `{type:'context.usage',used}`，打开会话、每轮结束、压缩结束和换模型后再按 `summary` 补 `{used,max}`；日志只留最新一条。
 - `rename`：`title` 去掉空白后不能为空，最长 1024 字符。
 
-能力里另有 `fork`、`rewind` 两个布尔值，只表示后端有此能力；主机还没有对应操作。
+旧的 `fork`、`rewind` 两个布尔值只表示后端能力。客户端仅在 `sessionFork` 为真时提供分叉操作。`session-fork` 调用后端原生分叉，复制当前完整会话至历史记录，保留原会话，不挂载副本。会话尚未空闲时回 `busy`。
 
 ## 外部 Agent 会话费用
 
