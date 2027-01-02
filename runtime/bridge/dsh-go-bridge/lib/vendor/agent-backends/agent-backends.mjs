@@ -27154,7 +27154,8 @@ async function prepareCodexRuntime(target, host, options = {}) {
       home: codexHomeDir(childEnv),
       windows: profile.env?.DSH_GO_CODEX_MODEL_WINDOWS,
       command: spawnCommand(executable.path, ["debug", "models", "--bundled"]),
-      env: catalogEnv
+      env: catalogEnv,
+      version: executable.version
     });
     if (catalog) args.push("-c", "model_catalog_json=" + JSON.stringify(catalog));
   }

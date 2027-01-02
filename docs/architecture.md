@@ -289,7 +289,7 @@ Codex 切换 API Key 后恢复旧会话：`runtime/lib/codex-sessions.mjs` 在�
 
 两份外部 Agent 后端由 `node runtime/lib/vendor-agent-backends.mjs --tui <dsh-TUI 检出目录>` 同时生成，加 `--check` 核对版本。脚本对临时副本应用 `runtime/lib/agent-backends.patch`，保留上游检出目录不变。ACP 目录查询优先借用同一后端目录、可执行版本和启动环境的活跃连接，冷启动与分页合计最多 45 秒。回归见 `runtime/tests/agent-host-catalog-lifecycle.test.mjs` 和 `runtime/tests/agent-host-vendored.test.mjs`。
 
-Codex 自定义渠道在新建或恢复会话时由两份 `lib/agents/codex-models.js` 读取渠道 `/models` 或手填的 `DSH_GO_CODEX_MODEL_WINDOWS`（可在渠道高级配置中逐模型编辑输入上限），在当前 CLI 的内置目录上补充缺失模型。子进程的 `CODEX_HOME` 或用户目录下已有 `model_catalog_json` 时优先使用用户配置。`channel-use` 的可选字段 `catalogRestartRequired` 表示网关已切换，但运行中的 Codex 须重启才能重新加载目录。目录按内容写入 Host 数据目录，在启动参数中传给 app-server。对应验证见 `runtime/tests/agent-host-codex-models.test.mjs`。
+Codex 自定义渠道在新建或恢复会话时由两份 `lib/agents/codex-models.js` 读取渠道 `/models` 或手填的 `DSH_GO_CODEX_MODEL_WINDOWS`（可在渠道高级配置中逐模型编辑输入上限），在当前 CLI 的内置目录上补充缺失模型。每个 Host 复用当前可执行版本的内置目录，完整的渠道元数据缓存 30 秒；修改渠道、Key 或主动查询模型时失效，失败和不完整结果不缓存。子进程的 `CODEX_HOME` 或用户目录下已有 `model_catalog_json` 时优先使用用户配置。`channel-use` 的可选字段 `catalogRestartRequired` 表示网关已切换，但运行中的 Codex 须重启才能重新加载目录。目录按内容写入 Host 数据目录，在启动参数中传给 app-server。对应验证见 `runtime/tests/agent-host-codex-models.test.mjs`。
 
 Antigravity 网关渠道的 `activeChannel.fallbackModel` 是首选渠道未匹配模型时的默认值。显式默认槽位优先，跨协议转换才默认使用渠道第一个模型。该字段只用于解释模型菜单，不重写 ACP 选项 ID，也不代表故障转移后的实际用量。
 

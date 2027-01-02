@@ -277,7 +277,7 @@ diff --git a/src/backends/codex/backend.ts b/src/backends/codex/backend.ts
    readonly channels?: CodexChannels
 +  readonly modelCatalog?: (request: {
 +    baseUrl: string; token: string | undefined; models: string[]; home: string; windows: string | undefined
-+    command: ReturnType<typeof spawnCommand>; env: NodeJS.ProcessEnv
++    command: ReturnType<typeof spawnCommand>; env: NodeJS.ProcessEnv; version?: string
 +  }) => Promise<string | undefined>
    readonly env?: NodeJS.ProcessEnv
    readonly hubDeps?: CodexHubDeps
@@ -293,7 +293,7 @@ diff --git a/src/backends/codex/backend.ts b/src/backends/codex/backend.ts
 +    const catalog = await options.modelCatalog({
 +      baseUrl: profile.baseUrl, token: launch.env[CODEX_CHANNEL_TOKEN_ENV],
 +      models: Object.values(channelModels), home: codexHomeDir(childEnv), windows: profile.env?.DSH_GO_CODEX_MODEL_WINDOWS,
-+      command: spawnCommand(executable.path, ['debug', 'models', '--bundled']), env: catalogEnv,
++      command: spawnCommand(executable.path, ['debug', 'models', '--bundled']), env: catalogEnv, version: executable.version,
 +    })
 +    // Catalogs are read at startup. Include the content-addressed path in the hub fingerprint.
 +    if (catalog) args.push('-c', 'model_catalog_json=' + JSON.stringify(catalog))

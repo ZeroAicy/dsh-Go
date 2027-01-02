@@ -10,6 +10,23 @@ import { writeJson } from './api-keys.js';
 
 const run = promisify(execFile);
 const positive = n => Number.isSafeInteger(n) && n > 0;
+const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+// Each Host retains only the current discovery and executable, including an
+// in-flight read. A failed or incomplete discovery must remain retryable.
+function cached(cache, field, key, load, ttl = Infinity, keep = () => true) {
+  if (!cache) return load();
+  const previous = cache[field];
+  if (previous?.key === key && previous.until > Date.now()) return previous.promise;
+  const entry = { key, until: Date.now() + ttl };
+  const forget = () => { if (cache[field] === entry) delete cache[field]; };
+  entry.promise = Promise.resolve().then(load).then(value => {
+    if (!keep(value)) forget();
+    return value;
+  }, error => { forget(); throw error; });
+  cache[field] = entry;
+  return entry.promise;
+}
 
 function manualWindows(raw) {
   if (raw) {
@@ -72,7 +89,7 @@ async function modelWindows({ baseUrl, token, models, windows: raw }, fetchImpl)
 }
 
 export async function codexModelCatalog(dataDir, request, {
-  fetchImpl = fetch, execute = run, debug, onChannelModels, platform = process.platform,
+  fetchImpl = fetch, execute = run, debug, onChannelModels, platform = process.platform, cache, discovery,
 } = {}) {
   try {
     const { command, env } = request;
@@ -86,13 +103,18 @@ export async function codexModelCatalog(dataDir, request, {
     });
     if (/^\s*["']?model_catalog_json["']?\s*=/m.test(config)) return;
     onChannelModels?.(request.models);
-    const windows = await modelWindows(request, fetchImpl);
+    const windowKey = digest([request.baseUrl, request.token, request.models, request.windows, discovery]);
+    const windows = new Map(await cached(cache, 'windows', windowKey, () => modelWindows(request, fetchImpl), 30_000,
+      value => value.size === new Set(request.models).size));
     if (!windows.size) return;
-    const { stdout } = await execute(command.file, command.args, {
-      env, timeout: 5000, maxBuffer: 16 * 1024 * 1024,
-      windowsHide: true, windowsVerbatimArguments: command.verbatim,
-    });
-    const catalog = JSON.parse(stdout);
+    const catalog = structuredClone(await cached(request.version ? cache : undefined, 'bundled',
+      digest([command, request.version, env]), async () => {
+        const { stdout } = await execute(command.file, command.args, {
+          env, timeout: 5000, maxBuffer: 16 * 1024 * 1024,
+          windowsHide: true, windowsVerbatimArguments: command.verbatim,
+        });
+        return JSON.parse(stdout);
+      }));
     for (const entry of catalog.models) windows.delete(entry.slug);
     if (!windows.size) return;
     // Use only the installed CLI's instructions. Never inherit a flagship
@@ -108,9 +130,11 @@ export async function codexModelCatalog(dataDir, request, {
         ...limits,
       });
     }
-    const digest = createHash('sha256').update(JSON.stringify(catalog)).digest('hex');
-    const file = resolve(dataDir, 'model-catalog', digest + '.json');
-    writeJson(file, catalog);
+    const file = resolve(dataDir, 'model-catalog', digest(catalog) + '.json');
+    if (!cache || cache.file !== file) {
+      writeJson(file, catalog);
+      if (cache) cache.file = file;
+    }
     return file;
   } catch {
     debug?.('codex: channel model metadata unavailable, keeping CLI defaults');

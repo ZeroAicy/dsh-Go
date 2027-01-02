@@ -220,6 +220,7 @@ export class AgentHub {
   #preparingDetection = new Map();
   #querying = new Set();
   #catalogs = new Map();
+  #codexCatalogCache = {};
   #dshCache = new Map();
   #live = new Map();
   #closedLogs = new Map(); // recently evicted/closed session key -> last messages, so peer read survives maxLive eviction
@@ -926,6 +927,7 @@ export class AgentHub {
 
   async #changeApiKeys(backendId, change) {
     const result = change((await this.#backends()).module, this.#dataDir(backendId));
+    if (backendId === 'codex') delete this.#codexCatalogCache.windows;
     // Detection read the route this change replaced.
     this.#invalidateDetection(backendId);
     this.#catalogs.delete(backendId);
@@ -1205,6 +1207,7 @@ export class AgentHub {
 
   /** The models a service lists for an address and key; the request is not queued behind channel changes. */
   async channelModels(raw) {
+    delete this.#codexCatalogCache.windows;
     return listChannelModels(await this.#channelOp(channels => channels.modelSource(raw)));
   }
 
@@ -1228,6 +1231,7 @@ export class AgentHub {
   async #changeChannels(run) {
     try { return await this.#channelOp(run); }
     finally {
+      delete this.#codexCatalogCache.windows;
       for (const id of targetIdsOf(this.#backendMap)) {
         this.#invalidateDetection(id);
         this.#catalogs.delete(id);
@@ -1561,15 +1565,19 @@ export class AgentHub {
       if (backendId === 'codex') host.codexTokenLimit = this.#settings.codexCompaction.tokenLimit;
       const options = backendId === 'codex' ? {
         ...(codexPrefs ? { prefs: codexPrefs } : {}),
-        modelCatalog: request => codexModelCatalog(host.dataDir, request, {
-          debug: host.debug,
-          // A save can land during launch. Use the profile read by the
-          // backend and the upstream actually queried by the gateway.
-          fetchImpl: viaGateway ? (url, init) => this.#gateway.fetchCodexModels(
-            url, init, target => { probeTarget = target; },
-          ) : undefined,
-          onChannelModels: models => { launchProfile = { models, windows: request.windows }; },
-        }),
+        modelCatalog: request => {
+          if (viaGateway) probeTarget = this.#gateway.codexModelsTarget?.(this.#getChannels(this.#vendor).resolveForBackend(backendId));
+          return codexModelCatalog(host.dataDir, request, {
+            cache: this.#codexCatalogCache, discovery: probeTarget,
+            debug: host.debug,
+            // A save can land during launch. Use the profile read by the
+            // backend and the upstream actually queried by the gateway.
+            fetchImpl: viaGateway ? (url, init) => this.#gateway.fetchCodexModels(
+              url, init, target => { probeTarget = target; },
+            ) : undefined,
+            onChannelModels: models => { launchProfile = { models, windows: request.windows }; },
+          });
+        },
       } : undefined;
       session = await backend.open(target, host, options);
     }
