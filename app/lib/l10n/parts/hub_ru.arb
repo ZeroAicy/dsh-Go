@@ -118,6 +118,8 @@
   "hubPluginUninstall": "Удалить",
   "hubSessionTurns": "{count, plural, one{{count} ход} few{{count} хода} many{{count} ходов} other{{count} хода}}",
   "hubSessionTurnsRunning": "{count, plural, one{{count} ход · В процессе} few{{count} хода · В процессе} many{{count} ходов · В процессе} other{{count} хода · В процессе}}",
+  "hubSessionLoadedTurns": "{count, plural, one{Загружен {count} ход} few{Загружено {count} хода} many{Загружено {count} ходов} other{Загружено {count} хода}}",
+  "hubSessionLoadedTurnsRunning": "{count, plural, one{Загружен {count} ход · В процессе} few{Загружено {count} хода · В процессе} many{Загружено {count} ходов · В процессе} other{Загружено {count} хода · В процессе}}",
   "hubSessionStepCount": "{count, plural, one{{count} шаг} few{{count} шага} many{{count} шагов} other{{count} шага}}",
   "hubSessionWaitTime": "Ждал вас {duration}",
   "hubSessionTurn": "Ход {turn}",

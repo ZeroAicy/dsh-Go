@@ -17575,6 +17575,16 @@ class L10nJa extends L10n {
   }
 
   @override
+  String hubSessionLoadedTurns(int count) {
+    return '$countターン読み込み済み';
+  }
+
+  @override
+  String hubSessionLoadedTurnsRunning(int count) {
+    return '$countターン読み込み済み · 実行中';
+  }
+
+  @override
   String hubSessionStepCount(int count) {
     return '$countステップ';
   }

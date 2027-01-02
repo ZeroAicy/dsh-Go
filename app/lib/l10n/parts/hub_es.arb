@@ -118,6 +118,8 @@
   "hubPluginUninstall": "Desinstalar",
   "hubSessionTurns": "{count, plural, one{1 turno} other{{count} turnos}}",
   "hubSessionTurnsRunning": "{count, plural, one{1 turno · En curso} other{{count} turnos · En curso}}",
+  "hubSessionLoadedTurns": "{count, plural, one{1 turno cargado} other{{count} turnos cargados}}",
+  "hubSessionLoadedTurnsRunning": "{count, plural, one{1 turno cargado · En curso} other{{count} turnos cargados · En curso}}",
   "hubSessionStepCount": "{count, plural, one{1 paso} other{{count} pasos}}",
   "hubSessionWaitTime": "Esperó {duration} por ti",
   "hubSessionTurn": "Turno {turn}",

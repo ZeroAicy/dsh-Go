@@ -18364,6 +18364,28 @@ class L10nEn extends L10n {
   }
 
   @override
+  String hubSessionLoadedTurns(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count turns loaded',
+      one: '1 turn loaded',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String hubSessionLoadedTurnsRunning(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count turns loaded · In progress',
+      one: '1 turn loaded · In progress',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String hubSessionStepCount(int count) {
     String _temp0 = intl.Intl.pluralLogic(count, locale: localeName, other: '$count steps', one: '1 step');
     return '$_temp0';

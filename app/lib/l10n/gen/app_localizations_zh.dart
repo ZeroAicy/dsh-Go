@@ -17503,6 +17503,16 @@ class L10nZh extends L10n {
   }
 
   @override
+  String hubSessionLoadedTurns(int count) {
+    return '已加载 $count 轮';
+  }
+
+  @override
+  String hubSessionLoadedTurnsRunning(int count) {
+    return '已加载 $count 轮 · 进行中';
+  }
+
+  @override
   String hubSessionStepCount(int count) {
     return '$count 步';
   }

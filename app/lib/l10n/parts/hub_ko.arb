@@ -118,6 +118,8 @@
   "hubPluginUninstall": "제거",
   "hubSessionTurns": "총 {count}턴",
   "hubSessionTurnsRunning": "총 {count}턴 · 진행 중",
+  "hubSessionLoadedTurns": "{count}턴 불러옴",
+  "hubSessionLoadedTurnsRunning": "{count}턴 불러옴 · 진행 중",
   "hubSessionStepCount": "{count}단계",
   "hubSessionWaitTime": "{duration} 동안 대기했어요",
   "hubSessionTurn": "{turn}번째 턴",

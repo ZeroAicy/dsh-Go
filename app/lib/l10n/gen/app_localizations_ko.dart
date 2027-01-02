@@ -17603,6 +17603,16 @@ class L10nKo extends L10n {
   }
 
   @override
+  String hubSessionLoadedTurns(int count) {
+    return '$count턴 불러옴';
+  }
+
+  @override
+  String hubSessionLoadedTurnsRunning(int count) {
+    return '$count턴 불러옴 · 진행 중';
+  }
+
+  @override
   String hubSessionStepCount(int count) {
     return '$count단계';
   }

@@ -10,7 +10,7 @@
 //   (ⓘ 信息) (☑ 进度) (⑂ 子代理) (± 改动) (◔ 用量)
 //
 //     把登录迁到新接口
-//     共 3 轮 · 进行中
+//     已加载 3 轮 · 进行中
 //   ╭ 用时  步骤  改动文件  tokens/秒 ──╮
 //   │ 上下文 ▬▬▬▬▬▬▬▬▬            34% │
 //   ╰──────────────────────────────────╯
@@ -527,13 +527,12 @@ class _Title extends ConsumerWidget {
     final theme = Theme.of(context);
     final turns = view.turns;
     final title = ref.watch(agentSessionAliasesProvider)[view.sessionId] ?? view.title?.trim() ?? '';
+    // A cached or retained tail may be incomplete even without an earlier-page cursor.
     final line = !started
         ? (view.opening ? l10n.agentBackendStarting(label) : l10n.agentBackendEmptyHint(label))
-        : turns.isEmpty
-        ? l10n.hubSessionNoTurns
         : view.running
-        ? l10n.hubSessionTurnsRunning(turns.length)
-        : l10n.hubSessionTurns(turns.length);
+        ? l10n.hubSessionLoadedTurnsRunning(turns.length)
+        : l10n.hubSessionLoadedTurns(turns.length);
     final rename = agentRenameAction(context, ref);
     return GestureDetector(
       behavior: HitTestBehavior.opaque,

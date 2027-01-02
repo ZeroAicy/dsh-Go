@@ -118,6 +118,8 @@
   "hubPluginUninstall": "アンインストール",
   "hubSessionTurns": "全 {count}ターン",
   "hubSessionTurnsRunning": "全 {count}ターン · 実行中",
+  "hubSessionLoadedTurns": "{count}ターン読み込み済み",
+  "hubSessionLoadedTurnsRunning": "{count}ターン読み込み済み · 実行中",
   "hubSessionStepCount": "{count}ステップ",
   "hubSessionWaitTime": "待機 {duration}",
   "hubSessionTurn": "第 {turn}ターン",

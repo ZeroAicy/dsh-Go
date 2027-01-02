@@ -32249,6 +32249,18 @@ abstract class L10n {
   /// **'共 {count} 轮 · 进行中'**
   String hubSessionTurnsRunning(int count);
 
+  /// No description provided for @hubSessionLoadedTurns.
+  ///
+  /// In zh, this message translates to:
+  /// **'已加载 {count} 轮'**
+  String hubSessionLoadedTurns(int count);
+
+  /// No description provided for @hubSessionLoadedTurnsRunning.
+  ///
+  /// In zh, this message translates to:
+  /// **'已加载 {count} 轮 · 进行中'**
+  String hubSessionLoadedTurnsRunning(int count);
+
   /// No description provided for @hubSessionStepCount.
   ///
   /// In zh, this message translates to:

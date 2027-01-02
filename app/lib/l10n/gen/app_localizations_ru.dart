@@ -19082,6 +19082,32 @@ class L10nRu extends L10n {
   }
 
   @override
+  String hubSessionLoadedTurns(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Загружено $count хода',
+      many: 'Загружено $count ходов',
+      few: 'Загружено $count хода',
+      one: 'Загружен $count ход',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String hubSessionLoadedTurnsRunning(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Загружено $count хода · В процессе',
+      many: 'Загружено $count ходов · В процессе',
+      few: 'Загружено $count хода · В процессе',
+      one: 'Загружен $count ход · В процессе',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String hubSessionStepCount(int count) {
     String _temp0 = intl.Intl.pluralLogic(
       count,
