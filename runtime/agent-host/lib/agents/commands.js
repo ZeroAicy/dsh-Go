@@ -140,7 +140,7 @@ export function createAgentCommands(hub, {
 } = {}) {
   async function attachment(key, message) {
     if (message.feed !== true) return attach(key);
-    const view = await hub.view(key, requestedTurns(message.historyTurns));
+    const view = await hub.view(key, requestedTurns(message.historyTurns), message.sourceHistory === true);
     // A session with many active tasks can have a very large state prefix.
     // The original streaming path can carry those facts across multiple frames.
     if (view.history && !fits(message, view)) delete view.history;
@@ -516,11 +516,13 @@ export function createAgentCommands(hub, {
       const key = str(message.key, 1024);
       if (!key || !str(message.instanceId, 128) || !str(message.epoch, 128) ||
           !Number.isSafeInteger(message.before) || message.before < 1) throw bad('invalid session history cursor');
+      if (message.sourceCursor !== undefined && !str(message.sourceCursor)) throw bad('sourceCursor must be a nonempty string');
       // Never cut a turn in two to fit a unary reply.
       for (let turns = HISTORY_TURNS; ; turns = Math.floor(turns / 2)) {
-        const page = hub.earlier(key, message, turns);
+        const page = await hub.earlier(key, message, turns);
         if (fits(message, page)) return page;
         if (turns === 1) {
+          if (message.sourceCursor !== undefined) throw new AgentError('history-too-large', 'one source turn exceeds the channel message limit');
           if (message.feed === true) {
             return fitting(message, hub.earlier(key, message, 1, true), 'history-too-large', 'session history state');
           }

@@ -178,6 +178,60 @@ void main() {
     expect(again.history, isNull);
   });
 
+  test('source cursors page before the live feed and survive reattachment', () async {
+    final host = _Host(), channel = host.channel(), pushed = <Object?>[];
+    host.say('tail');
+    host.attachFields = {
+      'instanceId': 'current',
+      'history': {'epoch': host.node.feed('s/$key').epoch, 'before': 1, 'sourceCursor': 'page-one'},
+    };
+    channel.pushes.listen((push) {
+      if (push is AgentEventsPush) pushed.addAll(texts(push.events));
+    });
+    final first = await channel.attach(key);
+    final cursor = first.history!;
+    expect(cursor.sourceCursor, 'page-one');
+    host.earlier = Completer();
+    final pending = channel.earlier(first.session, cursor);
+    host.say('during');
+    host.earlier!.complete({
+      'events': [
+        {'type': 'notice', 'text': 'older'},
+      ],
+      'history': {'epoch': cursor.epoch, 'before': 1, 'sourceCursor': 'page-two'},
+    });
+    final page = await pending;
+    expect(host.requests.last['sourceCursor'], 'page-one');
+    expect(page.history?.sourceCursor, 'page-two');
+    await channel.detach(key);
+    final again = await channel.attach(key);
+    expect(again.history?.sourceCursor, 'page-two');
+    expect(texts(again.events), ['older', 'tail', 'during']);
+    host.earlier = Completer()
+      ..complete({
+        'events': [
+          {'type': 'notice', 'text': 'oldest'},
+        ],
+      });
+    final last = await channel.earlier(again.session, again.history!);
+    expect(host.requests.last['sourceCursor'], 'page-two');
+    expect(last.history, isNull);
+    expect(texts(last.prepend(again.history!, again.events)), ['oldest', 'older', 'tail', 'during']);
+    expect(pushed, isNot(contains('older')));
+    expect(pushed, isNot(contains('oldest')));
+  });
+
+  test('an unchanged source cursor is rejected instead of repeating the same page', () async {
+    final host = _Host(), channel = host.channel();
+    host.say('tail');
+    final history = {'epoch': host.node.feed('s/$key').epoch, 'before': 1, 'sourceCursor': 'same'};
+    host.attachFields = {'instanceId': 'current', 'history': history};
+    final view = await channel.attach(key);
+    host.earlier = Completer()..complete({'events': [], 'history': history});
+    await expectLater(channel.earlier(view.session, view.history!), throwsA(isA<DshProtocolException>()));
+    expect((await channel.attach(key)).history?.sourceCursor, 'same');
+  });
+
   test('windowed first attach keeps the tail live and a reconnect keeps the older pages too', () async {
     final host = paged(), channel = host.channel(), pushed = <Object?>[];
     channel.pushes.listen((push) {

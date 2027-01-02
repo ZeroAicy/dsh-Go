@@ -271,7 +271,7 @@ Ubuntu 内运行 Android ELF 依赖宿主动态链接器配置。`DshProcess.kt`
 
 手机桥和独立主机的 `lib/agents/codex-compaction.js` 在 AgentHub 内按 Codex 会话累计实时 `usage` 及子代理用量增长。Codex 后端设置页的 `codex_compaction_card.dart` 通过 `agent_live_state.dart` 读写[主机配置](design/bridge-contract.md#外部-agent-资源设置)。默认累计 90 次后空闲时压缩，不打断运行中的回合。可选开启压缩并续跑，在回复数达到压缩阈值时停止运行中的回合，确认中断且压缩成功后，AgentHub 等会话空闲且无活动回合，再通过 `followup` 提交一次“继续”开启新回合。未开启续跑时可单独开启强制停止，达到停止阈值（默认 95 次）后停止并压缩，需手动继续。次数策略保存后立即生效。原生 Token 阈值独立可选，`runtime/lib/vendor-agent-backends.mjs` 通过 `codex-token-limit.mjs` 将主机配置接入 `thread/start` 和 `thread/resume` 的 `config.model_auto_compact_token_limit`，留空沿用 Codex 配置。关闭后仍计数并允许手动压缩。成功替换上下文后清零，失败保留计数、暂停自动重试，允许继续发送和手动 `/compact`。
 
-计数保存在主机数据目录的 `codex-replies/`，旧会话首次恢复时从本机 Codex 日志读主线程计数。会话快照、事件和 `host.state` 携带 `codexReplies`，Codex 后端设置和对话用量页显示当前会话计数。回归见 `runtime/tests/agent-host-codex-compaction.test.mjs`、`runtime/tests/agent-host-settings.test.mjs`、`app/test/agents/codex_compaction_test.dart`。
+计数保存在主机数据目录的 `codex-replies/`，旧会话首次恢复时优先从 Codex 返回的 rollout 路径读主线程计数，未提供路径时使用子进程实际采用的 Codex home。会话快照、事件和 `host.state` 携带 `codexReplies`，Codex 后端设置和对话用量页显示当前会话计数。回归见 `runtime/tests/agent-host-codex-compaction.test.mjs`、`runtime/tests/agent-host-codex-continuity.test.mjs`、`runtime/tests/agent-host-settings.test.mjs`、`app/test/agents/codex_compaction_test.dart`。
 
 Codex 忙时普通发送默认插话（`steer`），Tab 或长按发送选择排队（`followup`）。已收到接纳回执时，即使缺少同 ID 的用户消息回显也释放输入框。`runtime/lib/vendor-agent-backends.mjs` 打包时通过 `codex-queue-events.mjs` 补齐入队和插话转排队的 `pending.changed` 通知。`AgentQueuedSlot` 根据[队列快照](design/bridge-contract.md#外部-agent-排队消息)显示实际等待方式。回归见 `runtime/tests/agent-host-codex-queue.test.mjs`。
 
@@ -313,7 +313,7 @@ OpenAI 官方登录（`openai-siwc`）由 `app/assets/engine/auth/siwc/provider.
 
 Codex 适配器按自身后端元数据生成默认客户端标识（Codex 为 `codex-tui`），版本读取实际可执行文件，调用方可提供独立的 `clientInfo`；连接复用同时区分客户端标识，不改写其他后端。直连与网关共用该初始化流程，回归见 `runtime/tests/agent-host-codex-identity.test.mjs`。Codex 路由透传后端的 `User-Agent`、`originator` 和 `Accept`，Responses 同协议转发还保留线程、请求标识及明确列出的 Codex 协商头；跨协议转换不传这些 Responses 专用头，渠道自定义请求头优先。外部 Agent 的本地网关在 OpenAI Chat 和 Responses 的同协议转发及互转中传递缓存亲和标识。渠道未预设会话头时，网关将标识写入 `session-id` 和 `x-session-id`。同协议转发保留原请求体，可直接用作请求头的原有 `prompt_cache_key` 会复用。仅提供会话头或跨协议转换时按渠道派生标识，互转到官方端点时还会填入 `prompt_cache_key`。网关统计的输入总量包含缓存读取和写入，转换 Anthropic 用量时单独拆分，未报告的缓存数保持缺失。回归见 `runtime/tests/agent-host-codex-headers.test.mjs`、`runtime/tests/agent-host-gateway-server.test.mjs` 与 `runtime/tests/agent-host-gateway-translate.test.mjs`。
 
-外部 Codex 恢复对话时，若服务端提供历史文件路径，按文件大小选择完整记录或原生摘要。达到单帧预算一半、压缩格式或已知文件无法读取时使用摘要，并提示可能省略工具输出。首屏、旧页预取和断线补页保持原有 20 轮与游标顺序，接收上限仍为 96 MiB。调用方已指定工作目录时，查询路径与读取配置并行。回归见 `runtime/tests/agent-host-codex-history.test.mjs`。
+外部 Codex 恢复对话时，若服务端提供历史文件路径，按文件大小选择完整记录或原生摘要。达到单帧预算一半、压缩格式或已知文件无法读取时使用摘要，并提示可能省略工具输出。首屏、旧页预取和断线补页保持原有 20 轮与游标顺序，接收上限仍为 96 MiB。支持原生历史的客户端声明 `sourceHistory:true`，读完 Host 日志后通过同一 `session-earlier` 命令携带 `sourceCursor` 继续翻页；不同观察者不共享消费位置，旧页不进入实时 feed。调用方已指定工作目录时，查询路径与读取配置并行。回归见 `runtime/tests/agent-host-codex-history.test.mjs`、`runtime/tests/agent-host-codex-continuity.test.mjs` 与 `packages/dsh_client/test/agent_feeds_test.dart`。
 
 网关转换 Responses 请求时，合并 `tools` 与输入里的 `additional_tools`，用本次请求的别名表还原命名空间和自定义调用。流式自定义输入在 JSON 参数完整后才发送解包文本。普通文本不会转成工具调用。向 DeepSeek Chat 转发工具历史时，若只有异构协议的签名，`reasoning_content` 留空，不转发签名。
 

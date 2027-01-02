@@ -809,20 +809,24 @@ class AgentContextUsage {
 /// Exclusive boundary of the first displayed turn in one live session.
 /// [seed] contains the ongoing tasks and settings from the omitted part.
 class AgentHistoryCursor {
-  const AgentHistoryCursor({required this.epoch, required this.before, this.seed = const []});
+  const AgentHistoryCursor({required this.epoch, required this.before, this.seed = const [], this.sourceCursor});
 
   final String epoch;
   final int before;
   final List<JsonMap> seed;
+  final String? sourceCursor;
 
   static AgentHistoryCursor? fromJson(Object? json) {
     final map = asMap(json);
     final epoch = asString(map?['epoch']), before = asInt(map?['before']);
     if (epoch == null || epoch.isEmpty || before == null || before < 1) return null;
+    final sourceCursor = asString(map?['sourceCursor']);
+    if (map?['sourceCursor'] != null && (sourceCursor == null || sourceCursor.isEmpty)) return null;
     return AgentHistoryCursor(
       epoch: epoch,
       before: before,
       seed: asListOrEmpty(map?['seed']).map(asMapOrEmpty).toList(growable: false),
+      sourceCursor: sourceCursor,
     );
   }
 }
@@ -1094,10 +1098,12 @@ class AgentChannel {
       final reply = asMapOrEmpty(
         await request('session-earlier', {
           'feed': true,
+          'sourceHistory': true,
           'key': session.key,
           'instanceId': session.instanceId,
           'epoch': cursor.epoch,
           'before': cursor.before,
+          if (cursor.sourceCursor != null) 'sourceCursor': cursor.sourceCursor,
         }),
       );
       if (!current()) throw const DshClosedException('agent history changed');
@@ -1105,12 +1111,19 @@ class AgentChannel {
       final streamFrom = asInt(reply['streamFrom']);
       if (reply['events'] is! List ||
           reply['streamFrom'] != null &&
-              (streamFrom == null ||
+              (cursor.sourceCursor != null ||
+                  streamFrom == null ||
                   streamFrom < 1 ||
                   streamFrom >= cursor.before ||
                   history != null && streamFrom != history.before) ||
           reply['history'] != null &&
-              (history == null || history.epoch != cursor.epoch || history.before >= cursor.before)) {
+              (history == null ||
+                  history.epoch != cursor.epoch ||
+                  history.before > cursor.before ||
+                  history.before == cursor.before &&
+                      (cursor.sourceCursor == null ||
+                          history.sourceCursor == null ||
+                          history.sourceCursor == cursor.sourceCursor))) {
         throw const DshProtocolException('invalid agent history page');
       }
       final events = asListOrEmpty(reply['events']).map(asMapOrEmpty).toList();
@@ -1154,7 +1167,9 @@ class AgentChannel {
       linked = await (_linked ??= _link());
       checkCurrent();
     }
-    final reply = await request(op, linked ? {...args, 'feed': true, 'historyTurns': 30} : args);
+    // Older clients require strictly decreasing feed positions and cannot
+    // carry a backend cursor. Hosts expose source history only on opt-in.
+    final reply = await request(op, linked ? {...args, 'feed': true, 'historyTurns': 30, 'sourceHistory': true} : args);
     checkCurrent();
     if (!linked) return AgentAttachment.fromJson(reply);
     return _feeds.follow(asMapOrEmpty(reply), const Duration(seconds: 90));

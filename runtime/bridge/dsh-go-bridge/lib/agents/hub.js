@@ -57,7 +57,7 @@ import { Peers } from './peers.js';
 import { Rooms } from './rooms.js';
 import { activeChannelSummary, listChannelModels, ModelChannels, targetIdsOf } from './channels.js';
 import { SessionCost } from './session-cost.js';
-import { sessionWindow } from './session-history.js';
+import { sessionSourcePage, sessionWindow } from './session-history.js';
 import { DEFAULT_MODE_OPTION, isAutoApprovablePermission, isBypassMode, SessionModes, SYNTHETIC_BYPASS_OPTION } from './session-modes.js';
 import { SessionSettings } from './session-settings.js';
 import { FileUploads } from './file-upload.js';
@@ -1622,7 +1622,7 @@ export class AgentHub {
           resume: text => this.submit(key, { text, clientMessageId: randomUUID() }, 'followup'),
           publish: events => this.#publish(live, events),
         });
-        if (target.kind === 'resume') await live.compaction.restore(envSnapshot?.env);
+        if (target.kind === 'resume') await live.compaction.restore(envSnapshot?.env, session.capabilities.transcript?.source?.());
         live.compaction.configure(this.#settings.codexCompaction);
       }
       if (backendId === 'acp:dsh' && target.kind === 'resume' &&
@@ -1714,21 +1714,28 @@ export class AgentHub {
   }
 
   /** A live session for a client that reads its feed: everything but the events. */
-  async view(key, historyTurns) {
+  async view(key, historyTurns, sourceHistory = false) {
     const live = this.#require(key), capabilities = await this.capabilities(key);
     if (this.#live.get(key) !== live) throw new AgentError('not-live', 'this session is no longer running on the host');
     this.#awaitReader(live);
+    const source = sourceHistory ? live.session.capabilities.transcript?.source?.().cursor : undefined;
     return {
       key, feed: `${this.node.id}/s/${key}`, submissions: [...live.submissions.values()].map(entry => entry.receipt),
       ...this.#describe(live), capabilities,
-      ...(historyTurns ? sessionWindow(live.feed, historyTurns) : {}),
+      ...(historyTurns ? sessionWindow(live.feed, historyTurns, undefined, source) : {}),
     };
   }
 
-  earlier(key, { instanceId, epoch, before }, turns, stream = false) {
+  earlier(key, cursor, turns, stream = false) {
     const live = this.#require(key);
-    if (live.instanceId !== instanceId) throw new AgentError('history-expired', 'the session has restarted');
-    return sessionWindow(live.feed, turns, { epoch, before, stream });
+    if (live.instanceId !== cursor.instanceId) throw new AgentError('history-expired', 'the session has restarted');
+    if (cursor.sourceCursor !== undefined) {
+      return sessionSourcePage(live, cursor, turns, () => this.#live.get(key) === live).then(page => ({
+        ...page, events: page.events.map(event => this.#relay(live, event)),
+      }));
+    }
+    const source = cursor.sourceHistory === true ? live.session.capabilities.transcript?.source?.().cursor : undefined;
+    return sessionWindow(live.feed, turns, { ...cursor, stream }, source);
   }
 
   // Capabilities can outlive their session. Fence the actual synchronous

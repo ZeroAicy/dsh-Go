@@ -25853,6 +25853,20 @@ function createCodexTranscriptHistory(deps) {
     prefetch();
   };
   const capability = {
+    source: () => ({ ...deps.source?.(), cursor }),
+    // A Host can have several observers. Reading one cursor must not consume
+    // the synchronous TUI prefetch or advance another observer's page.
+    async page(before, limit = HISTORY_PAGE_TURNS) {
+      const gen = generation;
+      if (before === cursor) await pending;
+      if (closed || gen !== generation) throw new Error(codexText("codex-history-fetch-failed"));
+      if (before === cursor && cached && limit >= HISTORY_PAGE_TURNS) return { events: cached.events, sourceCursor: cached.next };
+      const answer = rec4(await deps.hub.call(CLIENT.threadTurnsList, { threadId: deps.threadId, cursor: before, ...deps.page ?? INITIAL_TURNS_PAGE, limit }));
+      if (closed || gen !== generation) throw new Error(codexText("codex-history-fetch-failed"));
+      const turns = [...arr3(answer?.data)].reverse().map(rec4).filter((row) => row !== void 0);
+      const next = str3(answer?.nextCursor);
+      return { events: replay(turns), ...next === void 0 || next === before ? {} : { sourceCursor: next } };
+    },
     record: () => {
       if (closed) return void 0;
       record5 ??= replay(loaded);
@@ -26371,7 +26385,7 @@ async function openCodexSession(deps) {
   const historyResponse = deps.target.kind === "resume" ? response : { initialTurnsPage: { data: [], nextCursor: null } };
   let history = createCodexTranscriptHistory({ hub, get page() {
     return historyPage;
-  }, get threadId() {
+  }, source: () => ({ home: codexHome, path: rolloutPath }), get threadId() {
     return threadId;
   }, cwd: opened.cwd, response: historyResponse, ctx, notice: (event) => emit([event]) });
   let replayHistory = history.takeInitial();
@@ -27333,7 +27347,7 @@ async function openCodexBackendSession(target, host, options = {}) {
     ...active,
     target,
     prefs: options.prefs ?? (host.dataDir === void 0 ? memoryCodexPrefs() : fileCodexPrefs(host.dataDir, host.debug)),
-    host: { debug: host.debug, locale: host.locale, sandboxAvailable: host.sandboxAvailable, mcpServers: host.mcpServers },
+    host: { debug: host.debug, locale: host.locale, sandboxAvailable: host.sandboxAvailable, mcpServers: host.mcpServers, codexTokenLimit: host.codexTokenLimit },
     doctor: { get bubblewrapMissing() {
       return active.hub.bubblewrapMissing;
     } }

@@ -1173,7 +1173,6 @@ index f1f9d7a..a5c930c 100644
          ...(input.models === undefined ? (current?.models === undefined ? {} : { models: current.models }) : { models: input.models }),
        })
 diff --git a/src/backends/codex/session/history.ts b/src/backends/codex/session/history.ts
-index 8ce1715..ca8a023 100644
 --- a/src/backends/codex/session/history.ts
 +++ b/src/backends/codex/session/history.ts
 @@ -1,9 +1,11 @@
@@ -1190,7 +1189,7 @@ index 8ce1715..ca8a023 100644
 +import { MAX_LINE_BYTES } from '../rpc/transport.js'
  import type { SessionCapabilities } from '../../../agent/capabilities.js'
  import type { AgentEvent, AgentEventOf } from '../../../agent/events.js'
-@@ -20,4 +22,18 @@ export const HISTORY_PAGE_TURNS = 20
+@@ -20,4 +22,18 @@
  /** The `initialTurnsPage` request of `thread/resume`. */
  export const INITIAL_TURNS_PAGE = { limit: HISTORY_PAGE_TURNS, sortDirection: 'desc', itemsView: 'full' } as const
 +type HistoryPage = Omit<typeof INITIAL_TURNS_PAGE, 'itemsView'> & { readonly itemsView: 'full' | 'summary' }
@@ -1209,26 +1208,58 @@ index 8ce1715..ca8a023 100644
 +}
 
  /** The resume answer's first page as events (advancing `ctx`), and the
-@@ -45,4 +61,5 @@ export interface CodexTranscriptHistory {
+@@ -33,5 +49,8 @@
+ export interface CodexTranscriptHistory {
+   takeInitial(): readonly AgentEvent[]
+-  readonly capability: NonNullable<SessionCapabilities['transcript']>
++  readonly capability: NonNullable<SessionCapabilities['transcript']> & {
++    source(): { home?: string; path?: string; cursor?: string }
++    page(cursor: string, limit?: number): Promise<{ events: readonly AgentEvent[]; sourceCursor?: string }>
++  }
+   /** Replace the paging snapshot; the caller owns live/backfill numbering. */
+   reset(response: Rec): void
+@@ -45,4 +64,6 @@
  }
  export interface CodexTranscriptHistoryDeps {
++  readonly source?: () => { home: string; path?: string }
 +  readonly page?: HistoryPage
    readonly hub: Pick<CodexHub, 'call'>
    readonly threadId: string
-@@ -57,5 +74,5 @@ const RECORD_TURNS_LIMIT = 1000
+@@ -57,5 +78,5 @@
  const RECORD_CHARS_LIMIT = 64 * 1024 * 1024
 
 -/** A synchronous bounded record over native full items, with one older page
 +/** A synchronous bounded record over native items, with one older page
   * ready ahead of the user. No I/O, decoding, or live seq changes on older(). */
  export function createCodexTranscriptHistory(deps: CodexTranscriptHistoryDeps): CodexTranscriptHistory {
-@@ -109,5 +126,5 @@ export function createCodexTranscriptHistory(deps: CodexTranscriptHistoryDeps):
+@@ -109,5 +130,5 @@
      const controller = new AbortController()
      abort = controller
 -    const request = deps.hub.call(CLIENT.threadTurnsList, { threadId: deps.threadId, cursor: before, limit: HISTORY_PAGE_TURNS, sortDirection: 'desc', itemsView: 'full' }, { signal: controller.signal })
 +    const request = deps.hub.call(CLIENT.threadTurnsList, { threadId: deps.threadId, cursor: before, ...(deps.page ?? INITIAL_TURNS_PAGE) }, { signal: controller.signal })
      const task = request.then(answer => {
        if (closed || generation !== gen) return
+@@ -141,5 +162,19 @@
+     prefetch()
+   }
+-  const capability: NonNullable<SessionCapabilities['transcript']> = {
++  const capability: CodexTranscriptHistory['capability'] = {
++    source: () => ({ ...deps.source?.(), cursor }),
++    // A Host can have several observers. Reading one cursor must not consume
++    // the synchronous TUI prefetch or advance another observer's page.
++    async page(before, limit = HISTORY_PAGE_TURNS) {
++      const gen = generation
++      if (before === cursor) await pending
++      if (closed || gen !== generation) throw new Error(codexText('codex-history-fetch-failed'))
++      if (before === cursor && cached && limit >= HISTORY_PAGE_TURNS) return { events: cached.events, sourceCursor: cached.next }
++      const answer = rec(await deps.hub.call(CLIENT.threadTurnsList, { threadId: deps.threadId, cursor: before, ...(deps.page ?? INITIAL_TURNS_PAGE), limit }))
++      if (closed || gen !== generation) throw new Error(codexText('codex-history-fetch-failed'))
++      const turns = [...arr(answer?.data)].reverse().map(rec).filter((row): row is Rec => row !== undefined)
++      const next = str(answer?.nextCursor)
++      return { events: replay(turns), ...(next === undefined || next === before ? {} : { sourceCursor: next }) }
++    },
+     record: () => {
+       if (closed) return undefined
 diff --git a/src/backends/codex/session/session.ts b/src/backends/codex/session/session.ts
 index 08f29a8..0fe241b 100644
 --- a/src/backends/codex/session/session.ts
@@ -1269,7 +1300,7 @@ index 08f29a8..0fe241b 100644
    // The replay fixes the numbering before any live event (resume only).
    const historyResponse = deps.target.kind === 'resume' ? response : { initialTurnsPage: { data: [], nextCursor: null } }
 -  let history = createCodexTranscriptHistory({ hub, get threadId() { return threadId }, cwd: opened.cwd, response: historyResponse, ctx, notice: event => emit([event]) })
-+  let history = createCodexTranscriptHistory({ hub, get page() { return historyPage }, get threadId() { return threadId }, cwd: opened.cwd, response: historyResponse, ctx, notice: event => emit([event]) })
++  let history = createCodexTranscriptHistory({ hub, get page() { return historyPage }, source: () => ({ home: codexHome, path: rolloutPath }), get threadId() { return threadId }, cwd: opened.cwd, response: historyResponse, ctx, notice: event => emit([event]) })
    let replayHistory: readonly AgentEvent[] | undefined = history.takeInitial()
    let live = createLiveTranslator(ctx, settings, deps.host.sandboxAvailable)
 @@ -375,4 +383,6 @@ export async function openCodexSession(deps: CodexSessionDeps): Promise<AgentSes

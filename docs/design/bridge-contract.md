@@ -162,6 +162,12 @@ follow 断开只结束这个观察者，终端继续存在；新的 attachmentId
 
 `canReachAgentBackends` 只表示本地载体会路由，不表示远端已放行。外部 `ds-harness-remote` Host 要把这三个端点加入 allowlist（watch 归为流），旧 Host 的拒绝原样上抛。
 
+## 外部 Agent 会话历史分页
+
+支持 feed 的客户端在 `open` / `attach` 中发送 `feed:true`、`historyTurns`（最多 30）和可选的 `sourceHistory:true`。返回的 `history` 为 `{epoch,before,seed,sourceCursor?}`；客户端先显示 `seed`，再订阅 `before` 起的实时 feed。`session-earlier` 带 `{key,instanceId,epoch,before,feed:true,sourceHistory:true,sourceCursor?}`，返回 `{events,history?,streamFrom?}`。新页替换旧 `seed` 并前插 `events`，实时订阅继续保留。无 `history` 表示已经到头。
+
+Codex 的初始历史为最近 20 轮。读到 Host 保留日志的开头后，只有声明 `sourceHistory:true` 的客户端才会取得原生 `sourceCursor`；旧客户端保持原有日志窗口。原生页的 `before` 不变，下一页以不同的 `sourceCursor` 标识。每个观察者独立传回游标，读取不消费其他观察者的页，也不把旧事件推入实时 feed。会话重启、重置或边界被裁剪后返回 `history-expired`。原生页超过预算时先减少整轮数量，单个回合仍超出预算则返回 `history-too-large`，不拆分回合或消耗游标。Host 保留日志内的超大回合仍可经 `streamFrom` 分片读取。
+
 ## 外部 Agent 资源设置
 
 owner 通过 WS 命令或 Remote `agentBackends/call` 发送 `{op:'settings'}`，返回 `{idleMinutes, maxLive, phone, scanWsl?, codexCompaction}`。可写字段为 `idleMinutes`（0、5、10、30、60）、`maxLive`（1–16 的整数）、`scanWsl`（布尔值）和 `codexCompaction`。省略的字段保留，非法值返回 `bad-request`，整次写入取消。设置操作不检测后端，也不启动新会话。
@@ -175,6 +181,8 @@ owner 通过 WS 命令或 Remote `agentBackends/call` 发送 `{op:'settings'}`�
 `tokenLimit` 独立于次数开关。正的安全整数在新建或重新打开会话时传给 Codex 的 `model_auto_compact_token_limit`，`null` 清除覆盖并沿用 Codex 配置。旧配置缺少新增字段时使用默认值，旧客户端写入时省略的新增字段保留现值。旧主机不返回 `autoResume` 时客户端提示更新主机，写入未得到相同配置的回执时不视为成功。
 
 支持压缩的 Codex 会话在 `live` 列表、附着快照、`events` 帧与 `host.state` 中返回可选的 `codexReplies`。该值是自上次成功替换上下文后的累计模型回复数，含子代理用量增长，客户端直接替换显示值。字段缺失表示主机没有报告，0 表示尚未收到回复或已清零。压缩失败保留计数并暂停自动重试，可继续发送或用 `/compact` 重试。停止或压缩仍在进行时继续拒收新输入。
+
+旧会话没有回复计数检查点时，优先读取 Codex 返回的本机 rollout 路径；未提供路径时使用该子进程实际采用的 Codex home 查询日志。渠道设置的 `CODEX_HOME` 和原生 daemon 的目录优先于 Host 的环境。
 
 新开会话在容量检查前加载保存的设置；调低 `maxLive` 不直接终止已有忙会话，后续打开仍按现有容量与空闲淘汰规则处理。非零空闲阈值用于既有每 60 秒一次的回收扫描；有观察者、运行中或等待动作的会话不因此被回收。
 
