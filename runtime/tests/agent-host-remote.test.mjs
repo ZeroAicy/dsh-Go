@@ -6,14 +6,16 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { dialGateway, parseLink } from '../agent-host/lib/gateway/gateway.js';
 import { generateKey, NoiseSession } from '../agent-host/lib/gateway/noise.js';
 import { RtcChunkCodec } from '../agent-host/lib/gateway/p2p.js';
 import { Node } from '../agent-host/lib/hive/node.js';
@@ -30,6 +32,7 @@ import {
 import {
   computePairingProof, computePairingProofKey, normalizeServerUrl, RemoteServerApi,
 } from '../agent-host/lib/remote/server-api.js';
+import { fitWindow, Transfers } from '../agent-host/lib/remote/transfers.js';
 import { startAgentHost } from '../agent-host/lib/server.js';
 import { acceptUpgrade } from '../agent-host/lib/ws.js';
 
@@ -217,6 +220,8 @@ function createMockRemoteServer({
     const raw = req.method === 'POST' ? await readRaw(req) : '';
     const jsonBody = () => (raw ? JSON.parse(raw) : {});
     const auth = req.headers.authorization;
+    // Also one this server does not know: what it was sent is the point.
+    if (path === '/api/v1/devices/register-owned-role') (state.ownedRoleTokens ??= []).push(auth);
 
     if (req.method === 'GET' && path === '/health') return sendJson(res, 200, { status: 'ok' });
 
@@ -429,15 +434,18 @@ function createMockRemoteServer({
 
     if (req.method === 'POST' && path === '/api/v1/devices/register-owned-role') {
       if (caller.restricted) return sendErr(res, 403, 'PAIRING_RESTRICTED');
+      if (state.rejectOwnedRole) { await state.rejectOwnedRole(); return sendErr(res, 401, 'AUTH_INVALID'); }
       const { device } = jsonBody();
       const prev = devices.get(device.deviceId);
       if (prev?.revoked) return sendErr(res, 403, 'DEVICE_REVOKED');
       if (prev && prev.descriptor.identityKey !== device.identityKey) return sendErr(res, 409, 'PEER_IDENTITY_MISMATCH');
       devices.set(device.deviceId, { descriptor: device, revoked: false, account: caller.account, restricted: false });
+      await state.beforeOwnedRoleResponse?.();
       return sendJson(res, 200, state.issueTokens(device.deviceId));
     }
 
     if (req.method === 'DELETE' && path === '/api/v1/devices/self') {
+      await state.beforeRevokeSelf?.();
       caller.revoked = true;
       return sendJson(res, 200, { status: 'revoked' });
     }
@@ -862,6 +870,7 @@ async function connectNoiseTestClient(mock, { hostDeviceId, hostIdentityKey, rtc
   return {
     rpc,
     events,
+    enableLargeMessages() { dshfIn.enableLargeMessages(); dshfOut.enableLargeMessages(); },
     sendRawRelay,
     closed,
     close() {
@@ -1330,7 +1339,7 @@ for (const mode of ['control-relay', 'relay-attach', 'webrtc']) {
 
     const opened = await client.rpc('harness.remote.call', {
       endpoint: 'agentBackends/call',
-      payload: { args: { request: { op: 'open', backend: 'claude', target: { kind: 'resume', sessionId: 's-remote-1', cwd: dataRoot } } } },
+      payload: { args: { request: { op: 'open', backend: 'claude', target: { kind: 'resume', sessionId: 's-remote-1', cwd: tmpdir() } } } },
     });
     assert.equal(opened.ok, true);
     assert.equal(opened.value.ok, true);
@@ -2353,6 +2362,189 @@ test('HostTunnel local DSH proxy rejects path traversal, returns DSH_PROXY_ERROR
   assert.equal(errCall.error.code, 'DSH_PROXY_ERROR');
 });
 
+// A 4.5 MiB chat snapshot used to close the whole tunnel; the phone reconnected, asked for the
+// same snapshot and lost the tunnel again, without end.
+const MIB = 1024 * 1024;
+const record = (seq, type, bytes, extra = {}) => ({ type: 'event', event: { type, seq, time: 1, data: 'x'.repeat(bytes), ...extra } });
+const message = (seq, bytes, extra) => record(seq, 'assistant/message', bytes, { surfaceOp: 'append', ...extra });
+
+test('fitWindow keeps the newest messages that fit, cut where DSH would cut', () => {
+  const seqs = window => window.records.map(r => r.event.seq);
+  const small = { records: [message(0, 10), message(1, 10)], hasMore: false };
+  assert.equal(fitWindow(small, 1000), small);
+
+  const records = [message(10, 400), record(11, 'step/end', 10), message(12, 400), record(13, 'step/end', 10), message(14, 400)];
+  const cut = fitWindow({ type: 'snapshot', cursor: 14, records, hasMore: false }, 1200);
+  assert.deepEqual([seqs(cut), cut.hasMore, cut.cursor], [[12, 13, 14], true, 14]);
+
+  // A message is never parted from the events it was built from, nor left out because of its own size.
+  const grouped = [message(20, 400), record(21, 'tool/result', 10), message(22, 400, { sourceEventSeqs: [21] }), message(23, 400)];
+  assert.deepEqual(seqs(fitWindow({ records: grouped }, 1200)), [21, 22, 23]);
+  const complete = { records: [record(10, 'tool/result', 400), message(11, 400), message(12, 400, { sourceEventSeqs: [10] })], hasMore: false };
+  assert.equal(fitWindow(complete, 1000), complete);
+  assert.deepEqual(seqs(fitWindow({ records: [message(30, 10), message(31, 5000), record(32, 'turn/end', 10)] }, 1000)), [31, 32]);
+});
+
+test('Transfers checks each chunk and drops a reply its client stopped waiting for', () => {
+  const transfers = new Transfers();
+  const request = Buffer.from('{"a":1}');
+  const data = request.toString('base64');
+  transfers.open({ transferId: 'a', totalBytes: request.length });
+  assert.throws(() => transfers.chunk({ transferId: 'a', index: 0, data: Buffer.alloc(1024).toString('base64') }), { code: 'INVALID_MESSAGE' });
+  transfers.chunk({ transferId: 'a', index: 0, data });
+  assert.equal(transfers.awaited('a'), true);
+  assert.deepEqual(transfers.take('a'), { a: 1 });
+  assert.equal(transfers.awaited('a'), true);
+  transfers.close({ transferId: 'a' });
+  assert.equal(transfers.awaited('a'), false);
+});
+
+test('a large chat opens on its newest messages and pages back; oversized replies fail alone', TIMEOUT, async t => {
+  const undo = cleanup(t);
+  const mock = createMockRemoteServer({ relayAttach: true });
+  await mock.start();
+  undo(() => mock.close());
+
+  const big = 'x'.repeat(5 * MIB);
+  const sent = [];
+  const dshSockets = new Set();
+  const dsh = http.createServer(async (req, res) => {
+    if (req.method === 'GET') {
+      res.writeHead(303, { location: '/', 'set-cookie': 'dsh-auth-local=c; Path=/; HttpOnly' });
+      return res.end();
+    }
+    let body = '';
+    for await (const part of req) body += part;
+    sent.push(JSON.parse(body).payload.args);
+    const value = req.url.endsWith('/session/events') ? { records: [0, 1, 2, 3, 4].map(seq => message(seq, MIB)), hasMore: false }
+      : req.url.endsWith('/big') ? big : 'small';
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ result: { ok: true, value } }));
+  });
+  dsh.on('upgrade', (req, socket, head) => {
+    const ws = acceptUpgrade(req, socket, head, { maxMessage: MAX_RELAY_FRAME_BYTES });
+    dshSockets.add(ws);
+    ws.once('close', () => dshSockets.delete(ws));
+    ws.on('message', raw => {
+      const msg = JSON.parse(raw);
+      if (msg.type !== 'open') return;
+      const item = value => ws.send(JSON.stringify({ type: 'item', streamId: msg.streamId, value }));
+      const { sizes, maxMessages } = msg.payload.args.request;
+      if (!sizes) return socket.destroy();
+      item({ type: 'snapshot', records: sizes.map((mib, seq) => message(seq, mib * MIB)), hasMore: false, maxMessages });
+      item('after');
+    });
+  });
+  await new Promise(resolve => dsh.listen(0, '127.0.0.1', resolve));
+  undo(async () => {
+    for (const ws of [...dshSockets]) ws.close(1001, 'bye');
+    await new Promise(resolve => dsh.close(resolve));
+  });
+
+  const dataRoot = mkdtempSync(join(tmpdir(), 'agent-remote-large-'));
+  undo(() => rmSync(dataRoot, { recursive: true, force: true }));
+  const host = await startAgentHost({
+    dataRoot,
+    gateway: { listen: { host: '127.0.0.1', discoveryPort: null } },
+    remote: {
+      dsh: {
+        endpoint: async () => ({ port: dsh.address().port, token: 'dsh-tok' }),
+        status: async () => ({ running: true, version: '0.4.0' }),
+      },
+    },
+  });
+  undo(() => host.close());
+  const url = new URL(host.url), token = url.searchParams.get('token');
+  const login = await apiPost(url, token, '/dsh-go/v1/remote-account', {
+    action: 'login-password', email: 'alice@example.test', password: 'secret-password-99', serverUrl: mock.state.url,
+  });
+  await until(async () => (await apiGet(url, token, '/dsh-go/v1/remote-account')).body.status === 'connected');
+  const client = await connectNoiseTestClient(mock.state, {
+    hostDeviceId: login.body.hostDeviceId,
+    hostIdentityKey: login.body.hostIdentityKey,
+  });
+  undo(() => client.close());
+
+  const call = endpoint => client.rpc('harness.remote.call', { endpoint, payload: { args: {} } });
+  const transfer = (step, params) => client.rpc(`harness.remote.transfer.${step}`, params);
+  const download = async ({ transferId, totalBytes, totalChunks }) => {
+    const parts = [];
+    for (let index = 0; index < totalChunks; index++) {
+      parts.push(Buffer.from((await transfer('read', { transferId, index })).data, 'base64'));
+    }
+    const bytes = Buffer.concat(parts);
+    assert.equal(bytes.length, totalBytes);
+    return JSON.parse(bytes);
+  };
+  const follow = async (request, open = {}) => {
+    const streamId = uuidV7();
+    const own = () => client.events.filter(e => e.data.streamId === streamId);
+    await client.rpc('harness.remote.stream.open', { streamId, endpoint: 'session/follow', payload: { args: { request } }, ...open });
+    await until(() => own().some(e => e.data.value === 'after' || e.data.reason));
+    return own();
+  };
+  const seqs = window => window.records.map(r => r.event.seq);
+  const failure = ([event]) => [event.data.reason, event.data.failure?.code];
+
+  // Any client, with no extension at all: the newest messages first, older ones by paging.
+  const [opening] = await follow({ sizes: [1, 1, 1, 1, 1] });
+  assert.deepEqual([seqs(opening.data.value), opening.data.value.hasMore], [[4], true]);
+  const page = (await call('session/events')).value;
+  assert.deepEqual([seqs(page), page.hasMore], [[4], true]);
+
+  // One message above the limit of an old client: that stream or call fails, the tunnel stays.
+  assert.deepEqual(failure(await follow({ sizes: [5] })), ['failed', 'RESPONSE_TOO_LARGE']);
+  await assert.rejects(call('test/big'), { code: 'RESPONSE_TOO_LARGE' });
+  assert.equal((await call('session/list')).value, 'small');
+
+  // A snapshot Node's WebSocket cannot take ends like an oversized one: the app asks for less.
+  assert.deepEqual(failure(await follow({ maxMessages: 500 })), ['failed', 'RESPONSE_TOO_LARGE']);
+  assert.deepEqual(failure(await follow({ maxMessages: 1 })), ['failed', 'DSH_PROXY_ERROR']);
+
+  const { capabilities } = await client.rpc('harness.transport.describe');
+  for (const name of ['remote.secure.16m.v1', 'harness.remote.transfer.v1', 'harness.remote.stream.transfer.v1']) {
+    assert.ok(capabilities.includes(name), name);
+  }
+  await client.rpc('remote.secure.negotiate', { maxMessageBytes: LARGE_SECURE_MESSAGE_BYTES });
+  client.enableLargeMessages();
+
+  // One 40 MiB message goes in chunks and keeps its place before the next frame.
+  const chunked = { transferFrames: true };
+  const [large, next] = await follow({ sizes: [1, 40] }, chunked);
+  assert.equal(next.data.value, 'after');
+  assert.ok(!('value' in large.data));
+  const whole = await download(large.data.transfer);
+  assert.equal(whole.streamId, large.data.streamId);
+  assert.deepEqual(seqs(whole.value), [1]);
+  const { transferId, totalChunks } = large.data.transfer;
+  await assert.rejects(transfer('read', { transferId, index: totalChunks }), { code: 'INVALID_MESSAGE' });
+  await transfer('close', { transferId });
+  await assert.rejects(transfer('read', { transferId, index: 0 }), { code: 'INVALID_MESSAGE' });
+
+  // Cancelling the stream releases a transfer its reader never picked up.
+  const [unread] = await follow({ sizes: [5] }, chunked);
+  await client.rpc('harness.remote.stream.close', { streamId: unread.data.streamId });
+  await assert.rejects(transfer('read', { transferId: unread.data.transfer.transferId, index: 0 }), { code: 'INVALID_MESSAGE' });
+
+  // Calls: both the request and the reply can travel in chunks.
+  const exchange = async (endpoint, args) => {
+    const id = uuidV7();
+    const bytes = Buffer.from(JSON.stringify({ endpoint, payload: { args } }));
+    const size = 512 * 1024;
+    await transfer('open', { transferId: id, totalBytes: bytes.length, totalChunks: Math.ceil(bytes.length / size) });
+    await assert.rejects(transfer('chunk', { transferId: id, index: 1, data: '' }), { code: 'INVALID_MESSAGE' });
+    for (let index = 0; index * size < bytes.length; index++) {
+      await transfer('chunk', { transferId: id, index, data: bytes.subarray(index * size, (index + 1) * size).toString('base64') });
+    }
+    return transfer('commit', { transferId: id });
+  };
+  const inline = await exchange('session/prompt', { text: 'y'.repeat(3 * MIB) });
+  assert.deepEqual(inline, { kind: 'inline', response: { ok: true, value: 'small' } });
+  assert.equal(sent.at(-1).text.length, 3 * MIB);
+  assert.equal((await download(await exchange('test/big', {}))).value.length, big.length);
+  await assert.rejects(exchange('../x', {}), { code: 'INVALID_MESSAGE' });
+});
+
 test('RemoteManager concurrent pollPairingStatus and confirmPairing commits once without double registerOwnedRole', TIMEOUT, async t => {
   const undo = cleanup(t);
   const mock = createMockRemoteServer();
@@ -2742,4 +2934,369 @@ test('RemoteManager removeHost revokes membership host-authoritatively and updat
   assert.equal(after.hosts.some(h => h.id === staleId), false);
   await host.remote.refreshHosts();
   assert.equal(host.remote.state().hosts.some(h => h.id === staleId), false);
+});
+
+// ── The desktop app's own client device (enroll-client) ─────────────────────
+
+const ACCOUNT_PATH = '/dsh-go/v1/remote-account';
+
+async function signedInHost(undo, mock) {
+  const dataRoot = mkdtempSync(join(tmpdir(), 'agent-remote-enroll-'));
+  undo(() => rmSync(dataRoot, { recursive: true, force: true }));
+  const host = await startAgentHost({ dataRoot, gateway: { listen: { host: '127.0.0.1', discoveryPort: null } } });
+  undo(() => host.close());
+  const url = new URL(host.url), token = url.searchParams.get('token');
+  const login = await apiPost(url, token, ACCOUNT_PATH, {
+    action: 'login-password', email: 'alice@example.test', password: 'secret-password-99', serverUrl: mock.state.url,
+  });
+  assert.equal(login.body.signedIn, true);
+  const { localKey } = JSON.parse(readFileSync(join(dataRoot, 'host.json'), 'utf8'));
+  return { host, url, token, localKey, state: login.body };
+}
+
+const appDevice = () => ({
+  deviceId: uuidV7(), identityKey: toBase64Url(generateKey().publicKey), platform: 'dsh-app-macos', clientVersion: '2.4.0',
+});
+
+test('enroll-client gives the local desktop app a client device and tokens of its own', TIMEOUT, async t => {
+  const undo = cleanup(t);
+  const mock = createMockRemoteServer();
+  await mock.start();
+  undo(() => mock.close());
+  const { host, url, token, localKey, state } = await signedInHost(undo, mock);
+  assert.equal(state.enrollsClient, true);
+  const companion = [...mock.state.devices.values()].find(d => d.descriptor.role === 'client').descriptor;
+
+  const device = appDevice();
+  const enrolled = await apiPost(url, token, ACCOUNT_PATH, { action: 'enroll-client', serverUrl: mock.state.url, localKey, device });
+  assert.equal(enrolled.status, 200);
+  assert.equal(enrolled.body.account, 'alice@example.test');
+  assert.equal(enrolled.body.serverUrl, mock.state.url);
+  const registered = mock.state.devices.get(device.deviceId).descriptor;
+  assert.deepEqual([registered.role, registered.identityKey, registered.platform], ['client', device.identityKey, 'dsh-app-macos']);
+  assert.notEqual(device.deviceId, companion.deviceId);
+
+  // Both clients keep refreshing: neither holds the other's rotating token.
+  const api = new RemoteServerApi(mock.state.url);
+  const rotated = await api.refreshTokens(device.deviceId, enrolled.body.tokens.refreshToken);
+  mock.state.expireAccessTokens(companion.deviceId);
+  assert.equal((await apiPost(url, token, ACCOUNT_PATH, { action: 'refresh-hosts' })).status, 200);
+  assert.ok((await api.listDevices(rotated.accessToken)).some(d => d.deviceId === state.hostDeviceId));
+
+  // Nothing of it, nor the key that allows it, is in what every holder of the host token may read.
+  const shown = JSON.stringify((await apiGet(url, token, ACCOUNT_PATH)).body)
+    + JSON.stringify((await apiGet(url, token, '/dsh-go/v1/gateway')).body)
+    + JSON.stringify((await apiGet(url, token, '/dsh-go/v1/agent-host')).body);
+  for (const secret of [localKey, enrolled.body.tokens.accessToken, enrolled.body.tokens.refreshToken]) {
+    assert.equal(shown.includes(secret), false);
+  }
+
+  await host.remote.logout();
+  const signedOut = await apiPost(url, token, ACCOUNT_PATH, { action: 'enroll-client', serverUrl: mock.state.url, localKey, device: appDevice() });
+  assert.deepEqual([signedOut.status, signedOut.body.error.code], [401, 'ACCOUNT_AUTH_REQUIRED']);
+});
+
+test('enroll-client is refused without the local key, and through the gateway even with it', TIMEOUT, async t => {
+  const undo = cleanup(t);
+  const mock = createMockRemoteServer();
+  await mock.start();
+  undo(() => mock.close());
+  const { host, url, token, localKey } = await signedInHost(undo, mock);
+  const before = mock.state.devices.size;
+  const refused = async (at, body) => {
+    const answer = await apiPost(at, token, ACCOUNT_PATH, { action: 'enroll-client', device: appDevice(), ...body });
+    assert.deepEqual([answer.status, answer.body.error?.code, answer.body.tokens], [403, 'local-only', undefined]);
+  };
+  // What a paired device holds is the host token alone.
+  for (const body of [{}, { localKey: token }, { localKey: '' }, { localKey: null }, { localKey: `${localKey}x` }]) await refused(url, body);
+
+  const { publicKey, secret, addresses } = parseLink((await host.gateway.pair()).pairing.link);
+  const phone = await dialGateway({
+    addresses, hostKey: Buffer.from(publicKey, 'base64url'), identity: generateKey(),
+    hello: { name: 'Phone', platform: 'android', pair: secret },
+  });
+  undo(() => phone.wire.close());
+  assert.equal(phone.reply.token, token);
+  assert.equal(JSON.stringify(phone.reply).includes(localKey), false);
+  const forwarder = net.createServer(socket => {
+    const stream = phone.wire.open('agents');
+    socket.pipe(stream).pipe(socket);
+    socket.on('error', () => stream.destroy());
+    stream.on('error', () => socket.destroy());
+    stream.on('close', () => socket.destroy());
+  });
+  await new Promise(resolve => forwarder.listen(0, '127.0.0.1', resolve));
+  undo(() => new Promise(resolve => { forwarder.close(resolve); phone.wire.close(); }));
+  const through = `http://127.0.0.1:${forwarder.address().port}`;
+
+  // The forwarded request does reach the host, and everything else still works through it.
+  assert.equal((await apiGet(through, token, ACCOUNT_PATH)).body.signedIn, true);
+  await refused(through, {});
+  await refused(through, { localKey });
+  // Headers that claim otherwise change nothing.
+  const claimed = await fetch(new URL(ACCOUNT_PATH, through), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-forwarded-for': '127.0.0.1', host: url.host },
+    body: JSON.stringify({ action: 'enroll-client', serverUrl: mock.state.url, localKey, device: appDevice() }),
+  });
+  assert.equal(claimed.status, 403);
+  await claimed.text();
+  assert.equal(mock.state.devices.size, before);
+  // Each half refuses alone: the key at the devices' door, and the local door without the key (above).
+  const door = host.gateway.target();
+  assert.equal(door.host, '127.0.0.1');
+  assert.notEqual(door.port, Number(url.port));
+  await refused(`http://127.0.0.1:${door.port}`, { localKey });
+
+  // Written and then reset: judged once the gateway's side of it is gone, it is a device's request all the same.
+  let verdict;
+  const handle = host.remote.handle;
+  const body = JSON.stringify({ action: 'enroll-client', serverUrl: mock.state.url, localKey, device: appDevice() });
+  const stream = phone.wire.open('agents');
+  stream.on('error', () => {});
+  host.remote.handle = async function (req, res, at, io) {
+    const sent = await io.readJson(req);
+    stream.destroy();
+    await until(() => req.socket.destroyed);
+    await handle.call(this, req, res, at, {
+      ...io, readJson: async () => sent, isLocal: key => { verdict = { key, local: io.isLocal(key) }; return verdict.local; },
+    });
+  };
+  stream.write(`POST ${ACCOUNT_PATH} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer ${token}\r\ncontent-length: ${body.length}\r\n\r\n${body}`);
+  await until(() => verdict);
+  delete host.remote.handle;
+  assert.deepEqual(verdict, { key: localKey, local: false });
+  assert.equal(mock.state.devices.size, before);
+
+  // A local request at the same time is still told apart.
+  assert.equal((await apiPost(url, token, ACCOUNT_PATH, { action: 'enroll-client', serverUrl: mock.state.url, localKey, device: appDevice() })).status, 200);
+});
+
+for (const mode of ['control-relay', 'relay-attach']) {
+  test(`enroll-client has no way in through a DSH Remote tunnel (${mode})`, TIMEOUT, async t => {
+    const undo = cleanup(t);
+    const mock = createMockRemoteServer({ relayAttach: mode === 'relay-attach' });
+    await mock.start();
+    undo(() => mock.close());
+    const { url, token, localKey, state } = await signedInHost(undo, mock);
+    await until(async () => (await apiGet(url, token, ACCOUNT_PATH)).body.status === 'connected');
+    const client = await connectNoiseTestClient(mock.state, {
+      hostDeviceId: state.hostDeviceId, hostIdentityKey: state.hostIdentityKey,
+    });
+    undo(() => client.close());
+    const before = mock.state.devices.size;
+    const request = { action: 'enroll-client', op: 'enroll-client', localKey, device: appDevice() };
+
+    for (const method of ['enroll-client', 'remote-account', 'dsh-go/v1/remote-account']) {
+      await assert.rejects(client.rpc(method, request), { code: 'METHOD_NOT_FOUND' });
+    }
+    for (const endpoint of ['enroll-client', 'remote-account', 'dsh-go/v1/remote-account', 'remoteAccount/enroll-client']) {
+      const answer = await client.rpc('harness.remote.call', { endpoint, payload: { args: request } });
+      assert.deepEqual([answer.ok, answer.error?.code], [false, 'DSH_NOT_AVAILABLE']);
+    }
+    const command = await client.rpc('harness.remote.call', { endpoint: 'agentBackends/call', payload: { args: { request } } });
+    assert.deepEqual([command.value.ok, command.value.error?.code], [false, 'unknown-op']);
+    assert.equal(mock.state.devices.size, before);
+  });
+}
+
+test('enroll-client from the network is refused on a host that listens on every interface', TIMEOUT, async t => {
+  const undo = cleanup(t);
+  const mock = createMockRemoteServer();
+  await mock.start();
+  undo(() => mock.close());
+  const { host, url, token, localKey } = await signedInHost(undo, mock);
+  const before = mock.state.devices.size;
+  const answers = [];
+  const account = host.remote.handle;
+  host.remote.handle = function (req, ...rest) {
+    Object.defineProperty(req.socket, 'remoteAddress', { value: answers.at(-1), configurable: true });
+    return account.call(this, req, ...rest);
+  };
+  for (const address of ['192.168.1.20', '::ffff:192.168.1.20', 'fe80::1', undefined]) {
+    answers.push(address);
+    const answer = await apiPost(url, token, ACCOUNT_PATH, { action: 'enroll-client', serverUrl: mock.state.url, localKey, device: appDevice() });
+    assert.deepEqual([answer.status, answer.body.error?.code], [403, 'local-only'], String(address));
+  }
+  assert.equal(mock.state.devices.size, before);
+  for (const address of ['127.0.0.1', '::1', '::ffff:127.0.0.1']) {
+    answers.push(address);
+    assert.equal((await apiPost(url, token, ACCOUNT_PATH, { action: 'enroll-client', serverUrl: mock.state.url, localKey, device: appDevice() })).status, 200);
+  }
+});
+
+test('enroll-client: hostOnly is refused, and a sign-out during enrolment leaves no device behind', TIMEOUT, async t => {
+  const undo = cleanup(t);
+  const mock = createMockRemoteServer();
+  await mock.start();
+  undo(() => mock.close());
+  const { host, url, token, localKey } = await signedInHost(undo, mock);
+
+  let reached, release;
+  const atServer = new Promise(resolve => { reached = resolve; }), held = new Promise(resolve => { release = resolve; });
+  mock.state.beforeOwnedRoleResponse = () => { reached(); return held; };
+  const device = appDevice();
+  const late = apiPost(url, token, ACCOUNT_PATH, { action: 'enroll-client', serverUrl: mock.state.url, localKey, device });
+  await atServer;
+  await host.remote.logout();
+  release();
+  const answer = await late;
+  assert.equal(answer.status, 401);
+  assert.equal(answer.body.tokens, undefined);
+  await until(() => mock.state.devices.get(device.deviceId).revoked);
+  mock.state.beforeOwnedRoleResponse = undefined;
+
+  const pairing = await apiPost(url, token, ACCOUNT_PATH, { action: 'pair-start' });
+  const { verificationCode } = mock.state.claimPairing(pairing.body.pairing.qrText);
+  await until(async () => (await apiGet(url, token, ACCOUNT_PATH)).body.pairing?.status === 'claimed');
+  const paired = await apiPost(url, token, ACCOUNT_PATH, { action: 'pair-confirm', code: verificationCode });
+  assert.equal(paired.body.hostOnly, true);
+  const hostOnly = await apiPost(url, token, ACCOUNT_PATH, { action: 'enroll-client', serverUrl: mock.state.url, localKey, device: appDevice() });
+  assert.deepEqual([hostOnly.status, hostOnly.body.error.code], [409, 'HOST_ONLY']);
+});
+
+/** A server's answer held back: `reached` once it is asked, answered after `release()`. */
+function gate() {
+  let reach, release;
+  const reached = new Promise(resolve => { reach = resolve; }), held = new Promise(resolve => { release = resolve; });
+  return { reached, release, hold: () => { reach(); return held; } };
+}
+
+test('enroll-client never sends the next server\'s host token to the one before it', TIMEOUT, async t => {
+  const undo = cleanup(t);
+  const a = createMockRemoteServer(), b = createMockRemoteServer();
+  for (const mock of [a, b]) { await mock.start(); undo(() => mock.close()); }
+  const { url, token, localKey } = await signedInHost(undo, a);
+  const answer = gate();
+  a.state.ownedRoleTokens = [];
+  a.state.rejectOwnedRole = answer.hold;
+  const late = apiPost(url, token, ACCOUNT_PATH, { action: 'enroll-client', serverUrl: a.state.url, localKey, device: appDevice() });
+  await answer.reached;
+  const moved = await apiPost(url, token, ACCOUNT_PATH, {
+    action: 'login-password', email: 'alice@example.test', password: 'secret-password-99', serverUrl: b.state.url,
+  });
+  assert.equal(moved.body.signedIn, true);
+  answer.release();
+  assert.equal((await late).body.tokens, undefined);
+  assert.equal(a.state.ownedRoleTokens.length, 1);
+});
+
+test('enroll-client during a sign-out, or whose caller is gone, leaves no device behind', TIMEOUT, async t => {
+  const undo = cleanup(t);
+  const mock = createMockRemoteServer();
+  await mock.start();
+  undo(() => mock.close());
+  const { host, url, token, localKey } = await signedInHost(undo, mock);
+
+  const gone = appDevice(), registering = gate(), caller = new AbortController();
+  mock.state.beforeOwnedRoleResponse = registering.hold;
+  const abandoned = fetch(new URL(ACCOUNT_PATH, url), {
+    method: 'POST', headers: { authorization: `Bearer ${token}` }, signal: caller.signal,
+    body: JSON.stringify({ action: 'enroll-client', serverUrl: mock.state.url, localKey, device: gone }),
+  });
+  await registering.reached;
+  caller.abort();
+  await assert.rejects(abandoned);
+  await sleep(50);
+  registering.release();
+  await until(() => mock.state.devices.get(gone.deviceId).revoked);
+
+  // Begun after the sign-out did, answered before it ended.
+  const during = appDevice(), revoking = gate(), answering = gate();
+  mock.state.beforeOwnedRoleResponse = answering.hold;
+  mock.state.beforeRevokeSelf = revoking.hold;
+  const signingOut = host.remote.logout();
+  await revoking.reached;
+  const late = apiPost(url, token, ACCOUNT_PATH, { action: 'enroll-client', serverUrl: mock.state.url, localKey, device: during });
+  await answering.reached;
+  revoking.release();
+  await signingOut;
+  mock.state.beforeRevokeSelf = undefined;
+  answering.release();
+  const answer = await late;
+  assert.deepEqual([answer.status, answer.body.tokens], [401, undefined]);
+  await until(() => mock.state.devices.get(during.deviceId).revoked);
+});
+
+test('enroll-client registers nothing on a server the app did not ask for', TIMEOUT, async t => {
+  const undo = cleanup(t);
+  const a = createMockRemoteServer(), b = createMockRemoteServer();
+  for (const mock of [a, b]) { await mock.start(); undo(() => mock.close()); }
+  const { url, token, localKey } = await signedInHost(undo, b);
+  const before = b.state.devices.size;
+  for (const serverUrl of [a.state.url, undefined]) {
+    const answer = await apiPost(url, token, ACCOUNT_PATH, { action: 'enroll-client', serverUrl, localKey, device: appDevice() });
+    assert.deepEqual([answer.status, answer.body.error.code], [409, 'SERVER_CHANGED']);
+  }
+  assert.equal(b.state.devices.size, before);
+});
+
+test('a paired phone cannot read the host keys and tokens through a session, over the gateway', TIMEOUT, async t => {
+  const undo = cleanup(t);
+  const mock = createMockRemoteServer();
+  await mock.start();
+  undo(() => mock.close());
+  const root = mkdtempSync(join(tmpdir(), 'agent-remote-files-')), dataRoot = join(root, 'agents');
+  undo(() => rmSync(root, { recursive: true, force: true }));
+  let opened = 0;
+  const backend = { id: 'codex', descriptor: { label: 'Codex' }, detect: async () => ({ installed: true }), open: async target => ({
+    ref: { backendId: 'codex', sessionId: target.sessionId ?? 's' + ++opened }, cwd: target.cwd, status: 'idle', capabilities: {},
+    history: async () => [], subscribe: () => () => {}, dispose: async () => {},
+  }) };
+  const host = await startAgentHost({
+    dataRoot, gateway: { listen: { host: '127.0.0.1', discoveryPort: null } },
+    hub: { load: async () => ({ codexBackend: backend, claudeBackend: { id: 'claude', descriptor: { label: 'Claude' }, detect: async () => ({ installed: false }) }, ACP_PRESETS: [], createAcpBackend: spec => ({ id: `acp:${spec.key}` }) }) },
+  });
+  undo(() => host.close());
+  const token = new URL(host.url).searchParams.get('token');
+  await host.remote.loginWithPassword({ email: 'alice@example.test', password: 'secret-password-99', serverUrl: mock.state.url });
+
+  const { publicKey, secret, addresses } = parseLink((await host.gateway.pair()).pairing.link);
+  const phone = await dialGateway({
+    addresses, hostKey: Buffer.from(publicKey, 'base64url'), identity: generateKey(),
+    hello: { name: 'Phone', platform: 'android', pair: secret },
+  });
+  undo(() => phone.wire.close());
+  const forwarder = net.createServer(socket => {
+    const stream = phone.wire.open('agents');
+    socket.pipe(stream).pipe(socket);
+    socket.on('error', () => stream.destroy());
+    stream.on('error', () => socket.destroy());
+    stream.on('close', () => socket.destroy());
+  });
+  await new Promise(resolve => forwarder.listen(0, '127.0.0.1', resolve));
+  undo(() => new Promise(resolve => { forwarder.close(resolve); phone.wire.close(); }));
+  const ws = new WebSocket(`ws://127.0.0.1:${forwarder.address().port}/dsh-go/v1/agent-backends/channel`, { headers: { authorization: `Bearer ${token}` } });
+  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error('no channel')); });
+  undo(() => ws.close());
+  let id = 0;
+  const ask = message => new Promise(resolve => {
+    const own = ++id;
+    ws.addEventListener('message', ({ data }) => { const reply = JSON.parse(data); if (reply.id === own) resolve(reply); });
+    ws.send(JSON.stringify({ id: own, ...message }));
+  });
+  for (const [cwd, above] of [[dataRoot, ''], [root, 'agents/']]) {
+    const session = await ask({ op: 'open', backend: 'codex', target: { kind: 'create', cwd } });
+    assert.ok(session.result?.key, JSON.stringify(session));
+    const { key, instanceId } = session.result;
+    for (const path of ['remote/account.json', 'gateway/identity.json', 'host.json']) {
+      const read = await ask({ op: 'workspace-file', key, instanceId, method: 'read', path: above + path, range: { offset: 1, limit: 99 } });
+      assert.equal(read.error?.code, 'workspace-file/outside-workspace', `${cwd} ${path}`);
+    }
+  }
+});
+
+test('start --json leaves the local key in host.json', TIMEOUT, async t => {
+  const undo = cleanup(t);
+  const root = mkdtempSync(join(tmpdir(), 'agent-start-json-')), home = join(root, 'home'), data = join(root, 'data');
+  const env = { ...process.env, HOME: home, USERPROFILE: home, DSH_GO_GATEWAY_HOST: '127.0.0.1', DSH_GO_NO_HOST_ENV_PROBE: '1' };
+  mkdirSync(home);
+  const cli = (...args) => execFileAsync(process.execPath, [CLI, ...args, '--data', data], { env, timeout: 25_000 });
+  undo(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const { stdout } = await cli('start', '--json');
+  undo(() => cli('stop'));
+  const shown = JSON.parse(stdout.trim().split('\n').at(-1)), kept = JSON.parse(readFileSync(join(data, 'host.json'), 'utf8'));
+  assert.ok(kept.localKey);
+  assert.equal(shown.token, kept.token);
+  assert.equal(stdout.includes(kept.localKey), false);
 });

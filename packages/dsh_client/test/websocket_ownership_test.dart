@@ -59,7 +59,11 @@ void main() {
   test('a timed-out upgrade closes its late socket without an owner close', () async {
     final rejected = expectLater(
       connection.connectWebSocket('/api/remote.mux', timeout: const Duration(milliseconds: 200)),
-      throwsA(isA<DshTransportException>().having((e) => e.cause, 'cause', isA<TimeoutException>())),
+      throwsA(
+        isA<DshTransportException>()
+            .having((e) => e.cause, 'cause', isA<TimeoutException>())
+            .having((e) => e.timeoutStage, 'timeoutStage', DshHttpTimeoutStage.opening),
+      ),
     );
     await host.received.future;
     await rejected;

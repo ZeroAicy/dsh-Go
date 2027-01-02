@@ -16327,8 +16327,7 @@ function fileChannelTokens(home = dshHomeDir(), debug = () => void 0) {
       if (fd !== void 0) closeSync3(fd);
     }
   };
-  const commit = (next) => {
-    const doc = parse2(next);
+  const commit = (next, doc = parse2(next)) => {
     if (!doc || !next) return;
     try {
       writeFileAtomic(home, FILE3, next);
@@ -16338,7 +16337,26 @@ function fileChannelTokens(home = dshHomeDir(), debug = () => void 0) {
       debug("dsh-tui: channel token write failed (" + (error instanceof Error ? error.message : String(error)) + ")");
     }
   };
+  const repair = () => {
+    const stored = () => {
+      try {
+        return readFileSync6(path, "utf8");
+      } catch {
+        return void 0;
+      }
+    };
+    const text2 = stored();
+    if (text2 === void 0) return;
+    const root = parse2(text2)?.contents;
+    if (!(0, import_yaml.isMap)(root) || root.items.length !== 1 || !(0, import_yaml.isMap)(root.get("refs"))) return;
+    const next = "version: 1\n" + text2;
+    const repaired = parse2(next);
+    if (!repaired?.has("version") || !repaired.has("refs")) return;
+    if (stored() !== text2) return repair();
+    commit(next, repaired);
+  };
   return {
+    repair,
     read: (ref) => {
       for (const file of filesFor(ref)) {
         const value = refsAt(file)?.get(ref);
@@ -16348,6 +16366,7 @@ function fileChannelTokens(home = dshHomeDir(), debug = () => void 0) {
     },
     write: (ref, value) => {
       if (refsWindows.has(path) && refsAt(path)?.get(ref) === value) return;
+      repair();
       const doc = load(path);
       if (doc === void 0) return;
       const refs = refsOf(doc);
@@ -16356,12 +16375,20 @@ function fileChannelTokens(home = dshHomeDir(), debug = () => void 0) {
         return;
       }
       if (refs?.get(ref) === value) return;
-      if (refs === void 0) doc.set("refs", { [ref]: value });
-      else refs.set(ref, value);
+      if (refs !== void 0) refs.set(ref, value);
+      else {
+        if (doc.contents === null) doc.set("version", 1);
+        else if (!doc.has("version")) {
+          debug("dsh-tui: channel token store has another layout; refusing to write");
+          return;
+        }
+        doc.set("refs", { [ref]: value });
+      }
       commit(doc.toString({ lineWidth: 0 }));
     },
     erase: (ref) => {
       if (refsWindows.has(path) && !refsAt(path)?.has(ref)) return;
+      repair();
       const doc = load(path);
       if (doc === void 0) return;
       const refs = refsOf(doc);
@@ -25853,6 +25880,20 @@ function createCodexTranscriptHistory(deps) {
     prefetch();
   };
   const capability = {
+    source: () => ({ ...deps.source?.(), cursor }),
+    // A Host can have several observers. Reading one cursor must not consume
+    // the synchronous TUI prefetch or advance another observer's page.
+    async page(before, limit = HISTORY_PAGE_TURNS) {
+      const gen = generation;
+      if (before === cursor) await pending;
+      if (closed || gen !== generation) throw new Error(codexText("codex-history-fetch-failed"));
+      if (before === cursor && cached && limit >= HISTORY_PAGE_TURNS) return { events: cached.events, sourceCursor: cached.next };
+      const answer = rec4(await deps.hub.call(CLIENT.threadTurnsList, { threadId: deps.threadId, cursor: before, ...deps.page ?? INITIAL_TURNS_PAGE, limit }));
+      if (closed || gen !== generation) throw new Error(codexText("codex-history-fetch-failed"));
+      const turns = [...arr3(answer?.data)].reverse().map(rec4).filter((row) => row !== void 0);
+      const next = str3(answer?.nextCursor);
+      return { events: replay(turns), ...next === void 0 || next === before ? {} : { sourceCursor: next } };
+    },
     record: () => {
       if (closed) return void 0;
       record5 ??= replay(loaded);
@@ -26371,7 +26412,7 @@ async function openCodexSession(deps) {
   const historyResponse = deps.target.kind === "resume" ? response : { initialTurnsPage: { data: [], nextCursor: null } };
   let history = createCodexTranscriptHistory({ hub, get page() {
     return historyPage;
-  }, get threadId() {
+  }, source: () => ({ home: codexHome, path: rolloutPath }), get threadId() {
     return threadId;
   }, cwd: opened.cwd, response: historyResponse, ctx, notice: (event) => emit([event]) });
   let replayHistory = history.takeInitial();
@@ -27140,7 +27181,8 @@ async function prepareCodexRuntime(target, host, options = {}) {
       home: codexHomeDir(childEnv),
       windows: profile.env?.DSH_GO_CODEX_MODEL_WINDOWS,
       command: spawnCommand(executable.path, ["debug", "models", "--bundled"]),
-      env: catalogEnv
+      env: catalogEnv,
+      version: executable.version
     });
     if (catalog) args.push("-c", "model_catalog_json=" + JSON.stringify(catalog));
   }
@@ -27333,7 +27375,7 @@ async function openCodexBackendSession(target, host, options = {}) {
     ...active,
     target,
     prefs: options.prefs ?? (host.dataDir === void 0 ? memoryCodexPrefs() : fileCodexPrefs(host.dataDir, host.debug)),
-    host: { debug: host.debug, locale: host.locale, sandboxAvailable: host.sandboxAvailable, mcpServers: host.mcpServers },
+    host: { debug: host.debug, locale: host.locale, sandboxAvailable: host.sandboxAvailable, mcpServers: host.mcpServers, codexTokenLimit: host.codexTokenLimit },
     doctor: { get bubblewrapMissing() {
       return active.hub.bubblewrapMissing;
     } }

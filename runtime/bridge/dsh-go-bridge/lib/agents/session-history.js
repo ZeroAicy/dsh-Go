@@ -104,14 +104,15 @@ function standing(entries, end) {
   ];
 }
 
-export function sessionWindow(feed, turns, cursor) {
+export function sessionWindow(feed, turns, cursor, sourceCursor) {
   const entries = [], starts = [];
-  let floor = 0, end;
+  let floor = 0, end, reset = false;
   for (const entry of feed.entries.values()) {
     const [pos, event] = entry;
     if (event.type.startsWith('host.')) continue;
     if (event.parentCallId == null) {
       if (event.type === 'session.reset') {
+        reset = true;
         starts.length = 0;
         floor = entries.length;
         end = undefined;
@@ -132,10 +133,14 @@ export function sessionWindow(feed, turns, cursor) {
   // flat history without any turn markers still uses the full stream.
   const start = cut === 0 && feed.floor > 0 ? starts[0] ?? end ?? 0 : cut;
   const result = {};
-  if (cut > floor || (!cursor && start > 0)) {
-    const seed = standing(entries, start === floor ? start + 1 : start);
+  const source = sourceCursor && !reset && feed.floor === 0 && entries.length > 0;
+  if (cut > floor || (!cursor && start > 0) || source) {
+    const seed = standing(entries, start === floor && !source ? start + 1 : start);
     result.history = { epoch: feed.epoch, before: entries[start][0], seed };
-    if (cut === floor) result.history.hasEarlier = false;
+    if (cut === floor) {
+      if (source) result.history.sourceCursor = sourceCursor;
+      else result.history.hasEarlier = false;
+    }
   }
   if (cursor) {
     // The last page starts at the most recent reset. Keep durable settings
@@ -149,4 +154,26 @@ export function sessionWindow(feed, turns, cursor) {
     else for (let i = start; i < end; i++) result.events.push(entries[i][1]);
   }
   return result;
+}
+
+// Source pages precede the immutable beginning of this live feed. Keep them
+// out of the tail so another observer never receives old turns as live work.
+export async function sessionSourcePage(live, cursor, turns, current) {
+  const { feed, session } = live;
+  const valid = () => current() && feed.epoch === cursor.epoch && feed.floor === 0 &&
+    [...feed.entries.values()].find(([, event]) => !event.type.startsWith('host.'))?.[0] === cursor.before &&
+    ![...feed.entries.values()].some(([, event]) => event.type === 'session.reset' && event.parentCallId == null);
+  if (!valid()) throw new AgentError('history-expired', 'the session history has changed');
+  const transcript = session.capabilities.transcript;
+  if (!transcript?.page) throw new AgentError('unsupported', 'the session has no source history');
+  let page;
+  try { page = await transcript.page(cursor.sourceCursor, turns); }
+  catch (error) {
+    if (!valid()) throw new AgentError('history-expired', 'the session history has changed');
+    throw error;
+  }
+  if (!valid()) throw new AgentError('history-expired', 'the session history has changed');
+  return { events: page.events, ...(page.sourceCursor ? {
+    history: { epoch: cursor.epoch, before: cursor.before, seed: [], sourceCursor: page.sourceCursor },
+  } : {}) };
 }

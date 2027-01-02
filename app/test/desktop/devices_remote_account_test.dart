@@ -531,17 +531,14 @@ void main() {
     expect(find.byKey(const ValueKey('devices-pair-scope')), findsOneWidget);
     expect(find.textContaining('已附带自建中继'), findsOneWidget);
 
-    // Offline host button is disabled and exposes a remove button with confirmation.
-    final offlineBtn = tester.widget<FilledButton>(
-      find.byKey(const ValueKey('devices-remote-host-action-home-nas')),
-    );
-    expect(offlineBtn.onPressed, isNull);
+    // An offline host has nothing to join with, and can be removed after a confirmation.
+    expect(find.byKey(const ValueKey('devices-remote-host-action-home-nas')), findsNothing);
     expect(find.byKey(const ValueKey('devices-remote-host-remove-linux-box')), findsNothing);
     await tester.ensureVisible(find.byKey(const ValueKey('devices-remote-host-remove-home-nas')));
     await tester.tap(find.byKey(const ValueKey('devices-remote-host-remove-home-nas')));
     await _settle(tester);
     expect(find.text('移除「书房 NAS」？'), findsOneWidget);
-    await tester.tap(find.widgetWithText(TextButton, '移除'));
+    await tester.tap(find.widgetWithText(FilledButton, '移除'));
     await _settle(tester);
     expect(fake.remoteCalls, contains('remove-host:home-nas'));
     expect(find.byKey(const ValueKey('devices-remote-host-home-nas')), findsNothing);
@@ -551,14 +548,14 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('devices-remote-host-action-linux-box')));
     await _settle(tester);
     expect(fake.remoteCalls, contains('connect-host:linux-box'));
-    expect(find.widgetWithText(TextButton, '断开'), findsNWidgets(2));
+    expect(find.widgetWithText(TextButton, '移出蜂巢'), findsNWidgets(2));
 
     // Disconnect only mac-studio; linux-box stays connected.
     await tester.ensureVisible(find.byKey(const ValueKey('devices-remote-host-action-mac-studio')));
     await tester.tap(find.byKey(const ValueKey('devices-remote-host-action-mac-studio')));
     await _settle(tester);
     expect(fake.remoteCalls, contains('disconnect-host:mac-studio'));
-    expect(find.widgetWithText(TextButton, '断开'), findsOneWidget);
+    expect(find.widgetWithText(TextButton, '移出蜂巢'), findsOneWidget);
 
     // Refresh & Logout.
     await tester.ensureVisible(find.byKey(const ValueKey('devices-remote-refresh')));
@@ -678,7 +675,7 @@ void main() {
     fake.setRemoteAccount(const RemoteAccountState(serverUrl: 'https://self-c.example.com', signedIn: false));
     await _settle(tester);
     expect(find.byKey(const ValueKey('devices-remote-2fa-input')), findsNothing);
-    expect(find.textContaining('当前二维码仅限局域网'), findsOneWidget);
+    expect(find.textContaining('仅限局域网'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

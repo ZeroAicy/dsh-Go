@@ -648,7 +648,7 @@ class DshConnection {
       }
       throw DshTransportException('WebSocket failed: ${error.message}', error);
     } on TimeoutException catch (error) {
-      throw DshTransportException('WebSocket connect timed out', error);
+      throw DshTransportException('WebSocket connect timed out', error, DshHttpTimeoutStage.opening);
     } on SocketException catch (error) {
       throw DshTransportException('WebSocket connect failed: ${error.message}', error);
     } on HttpException catch (error) {

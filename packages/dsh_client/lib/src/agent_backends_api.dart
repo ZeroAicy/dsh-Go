@@ -417,7 +417,8 @@ CodexCompactionSettings? _codexCompaction(Object? json) {
   return (enabled: enabled, compactAt: compactAt, stopAt: stopAt, forceStop: forceStop, autoResume: autoResume, tokenLimit: tokenLimit);
 }
 
-/// Session limits and preferences saved on this Host.
+/// How long the Host keeps an idle session nobody watches before ending it
+/// (0: at once, [neverIdle]: not for idling), and how many may be live together.
 class AgentHostSettings {
   const AgentHostSettings({
     required this.idleMinutes,
@@ -438,7 +439,12 @@ class AgentHostSettings {
     );
   }
 
-  static const idleChoices = [0, 5, 10, 30, 60];
+  /// A year. A plain number of minutes, so a Host downgraded below this choice
+  /// still reads its saved file as "keep", where a null or -1 would end every
+  /// idle session at once.
+  static const neverIdle = 525600;
+
+  static const idleChoices = [0, 5, 10, 30, 60, neverIdle];
 
   final int idleMinutes;
   final int maxLive;
@@ -809,20 +815,24 @@ class AgentContextUsage {
 /// Exclusive boundary of the first displayed turn in one live session.
 /// [seed] contains the ongoing tasks and settings from the omitted part.
 class AgentHistoryCursor {
-  const AgentHistoryCursor({required this.epoch, required this.before, this.seed = const []});
+  const AgentHistoryCursor({required this.epoch, required this.before, this.seed = const [], this.sourceCursor});
 
   final String epoch;
   final int before;
   final List<JsonMap> seed;
+  final String? sourceCursor;
 
   static AgentHistoryCursor? fromJson(Object? json) {
     final map = asMap(json);
     final epoch = asString(map?['epoch']), before = asInt(map?['before']);
     if (epoch == null || epoch.isEmpty || before == null || before < 1) return null;
+    final sourceCursor = asString(map?['sourceCursor']);
+    if (map?['sourceCursor'] != null && (sourceCursor == null || sourceCursor.isEmpty)) return null;
     return AgentHistoryCursor(
       epoch: epoch,
       before: before,
       seed: asListOrEmpty(map?['seed']).map(asMapOrEmpty).toList(growable: false),
+      sourceCursor: sourceCursor,
     );
   }
 }
@@ -997,6 +1007,7 @@ class AgentChannel {
   final _detachSeq = <String, int>{};
   final _forking = <String, Future<String>>{};
   Future<WebSocket>? _socket;
+  WebSocket? _connectedSocket;
   var _nextId = 1;
   var _closed = false;
 
@@ -1093,10 +1104,12 @@ class AgentChannel {
       final reply = asMapOrEmpty(
         await request('session-earlier', {
           'feed': true,
+          'sourceHistory': true,
           'key': session.key,
           'instanceId': session.instanceId,
           'epoch': cursor.epoch,
           'before': cursor.before,
+          if (cursor.sourceCursor != null) 'sourceCursor': cursor.sourceCursor,
         }),
       );
       if (!current()) throw const DshClosedException('agent history changed');
@@ -1104,12 +1117,19 @@ class AgentChannel {
       final streamFrom = asInt(reply['streamFrom']);
       if (reply['events'] is! List ||
           reply['streamFrom'] != null &&
-              (streamFrom == null ||
+              (cursor.sourceCursor != null ||
+                  streamFrom == null ||
                   streamFrom < 1 ||
                   streamFrom >= cursor.before ||
                   history != null && streamFrom != history.before) ||
           reply['history'] != null &&
-              (history == null || history.epoch != cursor.epoch || history.before >= cursor.before)) {
+              (history == null ||
+                  history.epoch != cursor.epoch ||
+                  history.before > cursor.before ||
+                  history.before == cursor.before &&
+                      (cursor.sourceCursor == null ||
+                          history.sourceCursor == null ||
+                          history.sourceCursor == cursor.sourceCursor))) {
         throw const DshProtocolException('invalid agent history page');
       }
       final events = asListOrEmpty(reply['events']).map(asMapOrEmpty).toList();
@@ -1153,10 +1173,17 @@ class AgentChannel {
       linked = await (_linked ??= _link());
       checkCurrent();
     }
-    final reply = await request(op, linked ? {...args, 'feed': true, 'historyTurns': 30} : args);
+    // Older clients cannot carry a backend cursor. Source history is opt-in.
+    final reply = await request(
+      op,
+      linked ? {...args, 'feed': true, 'historyTurns': 30, 'sourceHistory': true} : args,
+      // A linked attach starts nothing and leaves the log to the feed; an open
+      // launches the agent, and an older Host answers with the whole log.
+      timeout: linked && op == 'attach' ? const Duration(seconds: 30) : const Duration(seconds: 90),
+    );
     checkCurrent();
     if (!linked) return AgentAttachment.fromJson(reply);
-    return _feeds.follow(asMapOrEmpty(reply), const Duration(seconds: 90));
+    return _feeds.follow(asMapOrEmpty(reply));
   }
 
   Future<bool> _link() async {
@@ -1165,7 +1192,8 @@ class AgentChannel {
       if (_remote case final remote?) {
         ok = await remote.link(_feeds);
       } else {
-        final host = asString(asMap(await request('link', {'node': _feeds.node.id}))?['node']);
+        final reply = await request('link', {'node': _feeds.node.id}, timeout: const Duration(seconds: 30));
+        final host = asString(asMap(reply)?['node']);
         if (host == null) {
           ok = false;
         } else {
@@ -1472,6 +1500,29 @@ class AgentChannel {
   Future<AgentSessionCapabilities> modelMenu(String backend) async =>
       AgentSessionCapabilities.fromJson(await request('model-menu', {'backend': backend}));
 
+  /// As [modelMenu], but the Host asks the agent when it remembers nothing, or with [refresh] in any
+  /// case. [backend] may be `<agent>@<host>`, a device linked to this Host. Null: that device is away,
+  /// or it or this Host is too old to ask. An agent that could not be asked throws
+  /// `agent-backends/login-required`, `not-installed`, `model-list-timeout` or `model-list-failed`.
+  Future<AgentSessionCapabilities?> discoverModelMenu(String backend, {bool refresh = false, String lang = 'zh'}) async {
+    final Object? reply;
+    try {
+      // The Host gives up by itself after at most 50 seconds, within the default timeout.
+      reply = await request('model-menu', {
+        'backend': backend,
+        'discover': true,
+        if (refresh) 'refresh': true,
+        'lang': lang,
+      });
+    } on DshRemoteException catch (error) {
+      const cannot = {'agent-backends/unknown-op', 'agent-backends/unsupported', 'agent-backends/device-away'};
+      if (cannot.contains(error.code)) return null;
+      rethrow;
+    }
+    // An older Host ignores the flags and answers {} at once; a newer one always names every list.
+    return asMapOrEmpty(reply).isEmpty ? null : AgentSessionCapabilities.fromJson(reply);
+  }
+
   Future<AgentSessionCapabilities> sessionCapabilities(String key, {bool refreshModels = false}) async =>
       AgentSessionCapabilities.fromJson(
         await request('capabilities', {'key': key, if (refreshModels) 'refreshModels': true}),
@@ -1592,6 +1643,7 @@ class AgentChannel {
     final remote = _remote;
     if (remote != null) return remote.request(op, args, timeout: timeout);
     final socket = await (_socket ??= _open());
+    if (_closed) throw const DshClosedException('agent channel closed');
     final id = _nextId++;
     final reply = Completer<Object?>();
     _pending[id] = reply;
@@ -1599,6 +1651,10 @@ class AgentChannel {
     try {
       return await reply.future.timeout(timeout);
     } on TimeoutException {
+      if (op != 'ping') {
+        await checkConnection();
+        if (!identical(_connectedSocket, socket)) throw const DshTransportException('agent channel dropped');
+      }
       throw DshTransportException('agent channel: $op timed out');
     } finally {
       _pending.remove(id);
@@ -1607,8 +1663,20 @@ class AgentChannel {
 
   Future<WebSocket> _open() async {
     try {
-      final socket = await _connect!();
-      socket.listen(_receive, onDone: _down, onError: (Object _) => _down(), cancelOnError: true);
+      final socket = await Future<WebSocket>.sync(_connect!);
+      if (_closed) {
+        unawaited(socket.close().catchError((_) {}));
+        throw const DshClosedException('agent channel closed');
+      }
+      _connectedSocket = socket;
+      socket.listen(
+        (data) {
+          if (identical(_connectedSocket, socket)) _receive(data);
+        },
+        onDone: () => _down(socket),
+        onError: (Object _) => _down(socket),
+        cancelOnError: true,
+      );
       return socket;
     } catch (_) {
       _socket = null;
@@ -1645,7 +1713,25 @@ class AgentChannel {
     }
   }
 
-  void _down() {
+  /// Recheck an existing direct channel after a network change or resume.
+  /// A half-open socket can otherwise keep accepting writes until its heartbeat.
+  Future<void> checkConnection({Duration timeout = const Duration(seconds: 5)}) async {
+    final socket = _connectedSocket;
+    if (_closed || socket == null) return;
+    try {
+      await request('ping', const {}, timeout: timeout);
+    } on DshRemoteException {
+      // Even an older Host's unknown-op reply proves the channel is alive.
+    } catch (_) {
+      if (!identical(_connectedSocket, socket)) return;
+      _down(socket);
+      unawaited(socket.close().catchError((_) {}));
+    }
+  }
+
+  void _down(WebSocket socket) {
+    if (!identical(_connectedSocket, socket)) return;
+    _connectedSocket = null;
     _socket = null;
     _linked = null;
     _linkedValue = null;
@@ -1659,10 +1745,11 @@ class AgentChannel {
 
   Future<void> dispose() async {
     _closed = true;
+    final socket = _socket;
+    if (_connectedSocket case final connected?) _down(connected);
+    _socket = null;
     _feeds.dispose();
     await _remote?.dispose();
-    final socket = _socket;
-    _socket = null;
     try {
       await (await socket)?.close();
     } catch (_) {

@@ -146,6 +146,8 @@ follow 断开只结束这个观察者，终端继续存在；新的 attachmentId
 
 ## 外部 Agent 的 Remote 通道
 
+已有直连 WebSocket 可发送 `{id,op:"ping"}`，成功返回 `{id,ok:true,result:{}}`。该操作只验证通道，不读取配置、扫描或启动后端，也不调用上游。App 在网络变化、回到前台或请求回执超时时核验已建立的会话通道，5 秒无回执则断开并重新挂接原会话，不重放输入；握手超时和自动重连中的 attach 超时继续重试，手动读取在通道仍有响应时保留单次超时；旧 Host 的 `unknown-op` 回执也能证明通道可用。
+
 `AgentBackendsApi` 与 `AgentChannel` 在 HTTP 载体上走桥路由，在 Remote 载体上走下面三个 Gateway 端点。三者都只认 `ctx.invocation.peer` 为未撤销的 owner，请求里的身份字段不算数；HTTP、WebSocket 与 Remote 共用插件生命周期内的同一个 hub（`agents/remote.js`）。
 
 | 端点 | wire args | 返回值与副作用 | Dart 分类 |
@@ -160,9 +162,15 @@ follow 断开只结束这个观察者，终端继续存在；新的 attachmentId
 
 `canReachAgentBackends` 只表示本地载体会路由，不表示远端已放行。外部 `ds-harness-remote` Host 要把这三个端点加入 allowlist（watch 归为流），旧 Host 的拒绝原样上抛。
 
+## 外部 Agent 会话历史分页
+
+支持 feed 的客户端在 `open` / `attach` 中发送 `feed:true`、`historyTurns`（最多 30）和可选的 `sourceHistory:true`。返回的 `history` 为 `{epoch,before,seed,sourceCursor?}`；客户端先显示 `seed`，再订阅 `before` 起的实时 feed。`session-earlier` 带 `{key,instanceId,epoch,before,feed:true,sourceHistory:true,sourceCursor?}`，返回 `{events,history?,streamFrom?}`。新页替换旧 `seed` 并前插 `events`，实时订阅继续保留。无 `history` 表示已经到头。
+
+Codex 的初始历史为最近 20 轮。读到 Host 保留日志的开头后，只有声明 `sourceHistory:true` 的客户端才会取得原生 `sourceCursor`；旧客户端保持原有日志窗口。原生页的 `before` 不变，下一页以不同的 `sourceCursor` 标识。每个观察者独立传回游标，读取不消费其他观察者的页，也不把旧事件推入实时 feed。会话重启、重置或边界被裁剪后返回 `history-expired`。原生页超过预算时先减少整轮数量，单个回合仍超出预算则返回 `history-too-large`，不拆分回合或消耗游标。Host 保留日志内的超大回合仍可经 `streamFrom` 分片读取。
+
 ## 外部 Agent 资源设置
 
-owner 通过 WS 命令或 Remote `agentBackends/call` 发送 `{op:'settings'}`，返回 `{idleMinutes, maxLive, phone, scanWsl?, codexCompaction}`。可写字段为 `idleMinutes`（0、5、10、30、60）、`maxLive`（1–16 的整数）、`scanWsl`（布尔值）和 `codexCompaction`。省略的字段保留，非法值返回 `bad-request`，整次写入取消。设置操作不检测后端，也不启动新会话。
+owner 通过 WS 命令或 Remote `agentBackends/call` 发送 `{op:'settings'}`，返回 `{idleMinutes, maxLive, phone, scanWsl?, codexCompaction}`。可写字段为 `idleMinutes`（0、5、10、30、60，或表示「永不」的 525600）、`maxLive`（1–16 的整数）、`scanWsl`（布尔值）和 `codexCompaction`。省略的字段保留，非法值返回 `bad-request`，整次写入取消。设置操作不检测后端，也不启动新会话。
 
 设置保存在主机数据目录的 `session-settings.json`，串行合并部分更新，文件替换成功后生效。保存失败保留旧策略。`phone` 由当前宿主启动标记计算，不写入配置。没有保存值时，手机默认 10 分钟 / 2 个会话，电脑默认 30 分钟 / 4 个会话。
 
@@ -174,7 +182,11 @@ owner 通过 WS 命令或 Remote `agentBackends/call` 发送 `{op:'settings'}`�
 
 支持压缩的 Codex 会话在 `live` 列表、附着快照、`events` 帧与 `host.state` 中返回可选的 `codexReplies`。该值是自上次成功替换上下文后的累计模型回复数，含子代理用量增长，客户端直接替换显示值。字段缺失表示主机没有报告，0 表示尚未收到回复或已清零。压缩失败保留计数并暂停自动重试，可继续发送或用 `/compact` 重试。停止或压缩仍在进行时继续拒收新输入。
 
+旧会话没有回复计数检查点时，优先读取 Codex 返回的本机 rollout 路径；未提供路径时使用该子进程实际采用的 Codex home 查询日志。渠道设置的 `CODEX_HOME` 和原生 daemon 的目录优先于 Host 的环境。
+
 新开会话在容量检查前加载保存的设置；调低 `maxLive` 不直接终止已有忙会话，后续打开仍按现有容量与空闲淘汰规则处理。非零空闲阈值用于既有每 60 秒一次的回收扫描；有观察者、运行中或等待动作的会话不因此被回收。
+
+`idleMinutes:525600`（一年）即「永不」：不因空闲回收，达到 `maxLive` 时仍按空闲淘汰规则让位。它是普通分钟数，主机降级后读到已保存的值仍会保留会话。旧主机对它返回 `bad-request`，App 提示先更新主机。
 
 `idleMinutes:0` 表示会话一空闲且无人观察就关闭：保存该设置、新会话发布、后端事件或输入结算、最后一个观察者离开时立即应用，不等待扫描。尚未有观察者接入的会话也算无人观察；因此初始即空闲的会话会在第一次 attach 前关闭，该次 `open` 返回 `not-live`。异步能力读取期间，以及 unary open 与 Remote watch 之间，也不保留额外宽限；已关闭时沿用 `not-live`，不会自动重新打开或重发输入。关闭开始后立即从 live 列表移除，后端和暂存资源清理完成前仍占用容量。
 
@@ -203,6 +215,41 @@ ACP 重新检测期间可能暂时没有 catalog。此时 cached 请求仍回同
 - 后端没有预览（ACP、DSH）：`unsupported`。`sessionId` 缺失、`limit` 不是正整数：`bad-request`。读文件出错：`failed`。
 
 客户端拿到真正恢复出来的历史后，整体替换预览，不做合并。
+
+## 外部 Agent 可选项清单
+
+`{op:'model-menu',backend,discover?,refresh?,lang?}` 返回一个 Agent 可选的模型、模式和思考档位，不需要先打开会话。不带 `discover` 时只返回主机记住的清单，没有则为 `{}`。带 `discover:true` 时依次使用记住的清单、同一渠道的活跃会话，都没有就去问这个 Agent。`refresh:true` 跳过前两步。`backend` 可以写成 `codex@<主机>`，由本机经蜂巢转问。`lang` 只影响本次读取，记住的清单沿用当时的语言，要换语言用 `refresh`。
+
+```json
+{"models":{"options":[{"id":"m1","label":"One","efforts":[{"id":"low","label":"Low"}]}]},"modes":{"options":[{"id":"plan","label":"Plan"}]},"effort":{"levels":[{"id":"low","label":"Low"}]}}
+```
+
+三个字段总是齐全，没有的控制项为空数组，不含当前选择。模型的 `efforts` 缺省表示主机不清楚，改用 `effort.levels`；空数组表示该模型没有思考档位。模型 ID 原样用于开会话和群成员，不能自行拼接：原生 DSH 是 `provider/model`，`acp:dsh` 是 JSON 数组文本，如 `["deepseek-official","deepseek-v4-flash"]`。
+
+| 后端 | 怎样得到 |
+|---|---|
+| `claude`、`codex` | 短暂打开一个会话读取，不留记录，有每个模型的档位 |
+| `acp:dsh` | 同上，会话存到主机数据目录的临时文件夹，读完删除；逐个切换模型读取档位 |
+| `acp:opencode` | 同上，读完用 `opencode session delete` 删除；逐个切换模型读取档位 |
+| `acp:pi` | 短暂打开一个会话读取。切换模型会改掉用户在 Pi 里的默认模型，所以只有当前模型的档位 |
+| `acp:gemini`、`acp:qwen`、`acp:agy`、自定义 ACP | 短暂打开一个会话读取，只有当前模型的档位 |
+| `dsh`、`dsh-desktop` | 读 DSH 进程内的模型目录，不开会话 |
+
+读取用的会话都在主机数据目录的 `menu-probe` 文件夹里打开，主机的会话目录不显示它们。`acp:agy` 和自定义 ACP 自己的历史列表里可能留下一条空会话，所以只在有人要这个 Agent 的清单时才问，之后用记住的清单。列出后端、打开蜂巢页都不会触发读取。全程不发消息、不授权，也不打开登录页。
+
+清单按命令路径、渠道及其模型区分。切换渠道后不返回旧渠道的清单，读取途中切换则重新读取。经主机重新登录、更换密钥或保存正在使用的渠道后重新读取，主机重启后也一样，之前打开的会话不再作为来源。同一后端、渠道和账号的并发请求共用一次读取。一次请求合计最多等 45 秒，途中换了渠道也不重新计时。读取档位超时时照常返回模型，只缺没读到的档位。
+
+| 错误码 | 含义 |
+|---|---|
+| `login-required` | 这个 Agent 在那台主机上没有登录，或没有可用的密钥 |
+| `not-installed` | 没有安装 |
+| `model-list-timeout` | 没有在时限内答复 |
+| `model-list-failed` | 启动或读取失败 |
+| `unsupported` | 另一台设备或 DSH 插件的版本还不能列出模型 |
+| `device-away` | 另一台设备够不着 |
+| `unknown-backend` | 没有这个后端 |
+
+旧主机不认识 `discover`，仍只返回记住的清单或 `{}`，客户端据此判断不支持。
 
 ## App 执行主机通道
 

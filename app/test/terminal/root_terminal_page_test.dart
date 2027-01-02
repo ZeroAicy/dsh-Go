@@ -47,12 +47,15 @@ void main() {
       ),
     );
     await settleTerminal(tester);
-    await tester.tap(find.byKey(const ValueKey('terminal-system-shell')));
+    await tester.tap(find.byKey(const ValueKey('terminal-new-environment')));
+    await settleTerminal(tester);
+    await tester.tap(find.byKey(const ValueKey('terminal-environment-android')));
     await settleTerminal(tester);
     expect(find.text(appL10n.systemTerminalTitle), findsOneWidget);
     expect(find.text('android@sh'), findsOneWidget);
     expect(find.byKey(const ValueKey('root-terminal-badge')), findsNothing);
-    expect(find.byKey(const ValueKey('terminal-system-shell')), findsNothing);
+    expect(find.byKey(const ValueKey('terminal-new-environment')), findsOneWidget);
+    expect(local.created, hasLength(1));
     expect(tester.takeException(), isNull);
   });
 

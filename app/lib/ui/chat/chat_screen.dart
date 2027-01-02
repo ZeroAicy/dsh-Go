@@ -75,6 +75,7 @@ import '../../state/voice_state.dart';
 import '../../state/workspace_state.dart' show recentWorkspaceFilesProvider;
 import '../../state/workspaces_state.dart' show selectedWorkspaceProvider, workspaceTitle;
 import '../../usage/usage_stats.dart';
+import '../common/app_messenger.dart' show ClearOfNotices;
 import '../common/brief_notice.dart';
 import '../common/expandable_toolbar.dart';
 import '../common/fluid_bits.dart';
@@ -151,6 +152,7 @@ import 'widgets/activity_strip.dart';
 import 'widgets/attachments.dart';
 import 'widgets/chat_sync_banner.dart';
 import 'widgets/draft_crop.dart';
+import 'widgets/image_ask.dart' show ImageAsk, ImageAskScope;
 import 'widgets/notice_row.dart';
 import 'widgets/permission_pill.dart';
 import 'widgets/plus_panel.dart';
@@ -1641,7 +1643,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     }
   }
 
-  void _addDrafts(List<DraftAttachment> picked, {String? problem}) {
+  bool _addDrafts(List<DraftAttachment> picked, {String? problem}) {
     final (:ok, problem: said) = admitDrafts(_drafts, picked, problem: problem);
     if (ok.isNotEmpty) {
       setState(() {
@@ -1651,7 +1653,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
       _saveDraft();
     }
     if (said != null) showBriefNotice(context, said);
+    return ok.isNotEmpty;
   }
+
+  /// 看图页的「提问」「圈画」:图片放进这个对话的输入框,等人写一句再发。
+  ImageAsk _askIn(String sessionId, ChatDraftOwner owner) => (picture) {
+    if (!mounted || ref.read(currentSessionProvider) != sessionId) return false;
+    if (ref.read(chatDraftOwnerProvider) != owner) {
+      showBriefNotice(context, appL10n.pluginsOperationHostChanged);
+      return false;
+    }
+    if (!_addDrafts([picture])) return false;
+    // Once the viewer over the composer is on its way out.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _focus.requestFocus();
+    });
+    return true;
+  };
 
   Future<void> _cropDraft(BuildContext gallery, DraftAttachment original) async {
     if (!mounted || !_drafts.contains(original)) return;
@@ -2383,7 +2401,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     final status = switch (remoteStatus) {
       final remote? => HeaderStatus(
         remote.tone,
-        remote.label,
+        // The turn's state takes the place of the computer's name beside it; on a desktop, where
+        // another computer is easily taken for this one, the name stays and says it is connected.
+        isDesktop && !host.isThisComputer && sessionStatus != null
+            ? hostLabel(host.kind, ref.watch(hostNameProvider(host)))
+            : remote.label,
         spoken: linkReady && sessionStatus == null ? spoken : null,
       ),
       null when sessionStatus != null => sessionStatus,
@@ -2624,22 +2646,25 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                   if (n.depth == 0) _edges.reportBottom(n.metrics);
                                   return false;
                                 },
-                                child: ChatList(
-                                  key: ValueKey(sessionId),
-                                  sessionId: sessionId,
-                                  toTop: _toTop,
-                                  topInset: headerHeight,
-                                  bottomInset: ChatLayout.overlap,
-                                  scrolledUnder: _edges.scrolledUnder,
-                                  onWithdraw: _withdraw,
-                                  onSendNow: _sendNow,
-                                  onEditPrompt: _compose,
-                                  onResend: _resend,
-                                  onQuote: readOnly ? null : (passage) => _quote(sessionId, passage),
-                                  onToast: _composerToast,
-                                  onSwitchModel: readOnly ? null : _switchModel,
-                                  translationHost: translateOnExpand && !readOnly ? host : null,
-                                  offerReplyTranslation: !readOnly,
+                                child: ImageAskScope(
+                                  ask: readOnly ? null : _askIn(sessionId, ref.watch(chatDraftOwnerProvider)),
+                                  child: ChatList(
+                                    key: ValueKey(sessionId),
+                                    sessionId: sessionId,
+                                    toTop: _toTop,
+                                    topInset: headerHeight,
+                                    bottomInset: ChatLayout.overlap,
+                                    scrolledUnder: _edges.scrolledUnder,
+                                    onWithdraw: _withdraw,
+                                    onSendNow: _sendNow,
+                                    onEditPrompt: _compose,
+                                    onResend: _resend,
+                                    onQuote: readOnly ? null : (passage) => _quote(sessionId, passage),
+                                    onToast: _composerToast,
+                                    onSwitchModel: readOnly ? null : _switchModel,
+                                    translationHost: translateOnExpand && !readOnly ? host : null,
+                                    offerReplyTranslation: !readOnly,
+                                  ),
                                 ),
                               ),
                             ),
@@ -3097,7 +3122,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
   Widget? _composerPills(String? sessionId, {required bool autoApprove, GenerateParams? generate, bool risk = true}) {
     final capsule = generate == null
         ? null
-        : GenerateCapsule(params: generate, onTap: () => _openGenerateSheet(generate), onExit: _exitGenerate);
+        : ClearOfNotices(
+            child: GenerateCapsule(
+              params: generate,
+              onTap: () => _openGenerateSheet(generate),
+              onExit: _exitGenerate,
+            ),
+          );
     Widget? pill;
     if (!risk) {
       // Beside the activity strip ([_stripRisk]).

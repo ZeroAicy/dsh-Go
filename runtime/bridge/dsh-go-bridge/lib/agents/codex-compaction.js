@@ -9,6 +9,19 @@ import { createInterface } from 'node:readline';
 import { AgentError } from './errors.js';
 import { DEFAULT_CODEX_COMPACTION } from './session-settings.js';
 
+async function repliesInFile(path) {
+  let count = 0;
+  const lines = createInterface({ input: createReadStream(path), crlfDelay: Infinity });
+  for await (const line of lines) {
+    if (!line.includes('token_usage_record') && !line.includes('compacted')) continue;
+    let row;
+    try { row = JSON.parse(line); } catch { continue; } // An unfinished last line is not a reply.
+    if (row.type === 'compacted') count = 0;
+    if (row.type === 'token_usage_record') count++;
+  }
+  return count;
+}
+
 // Older sessions have no checkpoint and Codex transcript replay omits usage.
 // A UUIDv7 embeds the creation time. Check adjacent dates for local time zones.
 async function previousReplies(id, home) {
@@ -24,16 +37,7 @@ async function previousReplies(id, home) {
     }
     const name = files.find(file => file.endsWith('-' + id + '.jsonl'));
     if (!name) continue;
-    let count = 0;
-    const lines = createInterface({ input: createReadStream(join(dir, name)), crlfDelay: Infinity });
-    for await (const line of lines) {
-      if (!line.includes('token_usage_record') && !line.includes('compacted')) continue;
-      let row;
-      try { row = JSON.parse(line); } catch { continue; } // An unfinished last line is not a reply.
-      if (row.type === 'compacted') count = 0;
-      if (row.type === 'token_usage_record') count++;
-    }
-    return count;
+    return repliesInFile(join(dir, name));
   }
   return 0;
 }
@@ -70,7 +74,7 @@ export class CodexCompaction {
     this.#file = join(dataRoot, 'codex-replies', id + '.json');
   }
 
-  async restore(env) {
+  async restore(env, source) {
     try {
       const saved = JSON.parse(await readFile(this.#file, 'utf8'));
       if (!Number.isSafeInteger(saved.count) || saved.count < 0) throw new Error('Invalid Codex reply count');
@@ -82,8 +86,10 @@ export class CodexCompaction {
       if (error.code !== 'ENOENT') this.#storageWarning();
     }
     try {
-      const home = env?.CODEX_HOME || process.env.CODEX_HOME || join(homedir(), '.codex');
-      this.#count = await previousReplies(this.#live.session.ref.sessionId, home);
+      const home = source?.home || env?.CODEX_HOME || process.env.CODEX_HOME || join(homedir(), '.codex');
+      this.#count = source?.path && !source.path.endsWith('.zst')
+        ? await repliesInFile(source.path)
+        : await previousReplies(this.#live.session.ref.sessionId, home);
     } catch { this.#storageWarning(); }
   }
 

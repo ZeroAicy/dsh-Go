@@ -19,6 +19,7 @@ import 'dart:math' as math;
 import 'dart:ui' show lerpDouble;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show KeyDownEvent, KeyEvent, LogicalKeyboardKey;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
@@ -72,6 +73,9 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
   );
   final _navigators = {for (final section in DesktopSection.values) section: GlobalKey<NavigatorState>()};
 
+  /// One each: a picture grows out of its place within its own section.
+  final _heroes = {for (final section in DesktopSection.values) section: MaterialApp.createMaterialHeroController()};
+
   /// Built once first shown, then kept: each part stays as it was left.
   final _shown = <DesktopSection>{};
   late final AppLifecycleListener _lifecycle;
@@ -84,6 +88,7 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
   @override
   void initState() {
     super.initState();
+    FocusManager.instance.addLateKeyEventHandler(_escape);
     _lifecycle = AppLifecycleListener(
       onResume: () {
         if (mounted) unawaited(ref.read(agentBackendsScanProvider.notifier).maybeRefresh());
@@ -94,6 +99,7 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
         if (!mounted) return;
         unawaited(checkForUpdates(context, ref));
       }
+
       _updateCheckRequests = DesktopWindow.instance.onUpdateCheckRequested.listen((_) => runCheck());
       if (DesktopWindow.instance.consumeUpdateCheckRequest()) {
         WidgetsBinding.instance.addPostFrameCallback((_) => runCheck());
@@ -127,7 +133,11 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
   void dispose() {
     unawaited(_updateCheckRequests?.cancel());
     unawaited(_menuCommands?.cancel());
+    FocusManager.instance.removeLateKeyEventHandler(_escape);
     _lifecycle.dispose();
+    for (final heroes in _heroes.values) {
+      heroes.dispose();
+    }
     _fold.dispose();
     super.dispose();
   }
@@ -229,6 +239,25 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
     unawaited(_front?.maybePop());
   }
 
+  /// Esc that nothing in focus took goes one step back: a page or dialog over the whole window
+  /// first ([DesktopShortcuts] is not above those), then the part in front. Taking the key also
+  /// keeps macOS from sending it to a text field a second time.
+  KeyEventResult _escape(KeyEvent event) {
+    if (event is! KeyDownEvent ||
+        event.logicalKey != LogicalKeyboardKey.escape ||
+        desktopImeComposing() ||
+        ref.read(desktopFirstRunDoneProvider) == false) {
+      return KeyEventResult.ignored;
+    }
+    final window = Navigator.of(context, rootNavigator: true);
+    if (window.canPop()) {
+      unawaited(window.maybePop());
+    } else {
+      _back();
+    }
+    return KeyEventResult.handled;
+  }
+
   /// A command from a Mac's menu bar: what its key does here.
   void _run(DesktopCommand command) {
     if (!mounted || desktopImeComposing() || ref.read(desktopFirstRunDoneProvider) == false) return;
@@ -327,10 +356,7 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
                                   key: const ValueKey('first-run'),
                                   onDone: () => unawaited(ref.read(desktopFirstRunDoneProvider.notifier).finish()),
                                 )
-                              : KeyedSubtree(
-                                  key: const ValueKey('frame'),
-                                  child: _columns(context, layout, section),
-                                ),
+                              : KeyedSubtree(key: const ValueKey('frame'), child: _columns(context, layout, section)),
                         ),
                       ),
                     ],
@@ -397,29 +423,36 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
             // Folded keeps the static hairline; unfolded lets the overlay handle draw it once.
             SizedBox(width: 1, child: layout.folded ? ColoredBox(color: hairline) : null),
             Expanded(
-              child: RepaintBoundary(
-                // Pages measure the room beside the sidebar, not the whole window.
-                child: LayoutBuilder(
-                  builder: (context, box) => Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      for (final each in DesktopSection.values)
-                        if (_shown.contains(each))
-                          _Layer(
-                            key: ValueKey(each),
-                            front: each == section,
-                            size: box.biggest,
-                            child: HeroControllerScope.none(
-                              child: Theme(
-                                data: _sectionTheme,
-                                child: Navigator(
-                                  key: _navigators[each],
-                                  onGenerateRoute: (_) => MaterialPageRoute<void>(builder: (_) => _Root(each)),
+              // Each part's Navigator has a barrier that silences all painted before it: kept to this
+              // side, or a screen reader finds neither the sidebar nor the title bar.
+              child: Semantics(
+                container: true,
+                explicitChildNodes: true,
+                child: RepaintBoundary(
+                  // Pages measure the room beside the sidebar, not the whole window.
+                  child: LayoutBuilder(
+                    builder: (context, box) => Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        for (final each in DesktopSection.values)
+                          if (_shown.contains(each))
+                            _Layer(
+                              key: ValueKey(each),
+                              front: each == section,
+                              size: box.biggest,
+                              child: HeroControllerScope(
+                                controller: _heroes[each]!,
+                                child: Theme(
+                                  data: _sectionTheme,
+                                  child: Navigator(
+                                    key: _navigators[each],
+                                    onGenerateRoute: (_) => MaterialPageRoute<void>(builder: (_) => _Root(each)),
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -475,10 +508,7 @@ class _LinuxWindowChrome extends ConsumerWidget {
           body!,
           if (!maximized) ...[
             Positioned.fill(
-              child: DesktopWindow.instance.resizeArea(
-                resizeEdgeSize: resizeEdgeSize,
-                child: const SizedBox.shrink(),
-              ),
+              child: DesktopWindow.instance.resizeArea(resizeEdgeSize: resizeEdgeSize, child: const SizedBox.shrink()),
             ),
             Positioned.fill(
               child: IgnorePointer(
@@ -526,7 +556,7 @@ class _Root extends StatelessWidget {
   Widget build(BuildContext context) => switch (section) {
     DesktopSection.chat => const _ChatColumns(),
     DesktopSection.hive => const HiveInFront(child: HivePage()),
-    DesktopSection.devices => const DevicesPage(),
+    DesktopSection.devices => DevicesPage(onControlled: _FrameContent.of(context).onChatShown),
     DesktopSection.agents => AgentsPage(onSelected: _FrameContent.of(context).onChatShown),
   };
 }

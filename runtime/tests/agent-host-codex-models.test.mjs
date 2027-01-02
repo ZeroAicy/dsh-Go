@@ -36,6 +36,53 @@ for (const dir of ['agent-host', 'bridge/dsh-go-bridge']) {
   };
   const { codexBackend, closeAllCodexHubs } = await import(`../${dir}/lib/vendor/agent-backends/agent-backends.mjs`);
 
+  test(`${dir}: repeated and concurrent opens share discovery and the installed CLI catalog`, async t => {
+    const home = fixture(t), cache = {};
+    let probes = 0, exports = 0, now = 1000;
+    t.mock.method(Date, 'now', () => now);
+    const params = { ...request, home, models: [model], version: '0.177.4' };
+    const options = {
+      cache,
+      fetchImpl: async () => { probes++; return Response.json({ data: [{ id: model, max_input_tokens: 96000 }] }); },
+      execute: async () => { exports++; return { stdout: JSON.stringify({ models: [bundled] }) }; },
+    };
+    const load = (changes = {}) => codexModelCatalog(home, { ...params, ...changes }, options);
+    const paths = await Promise.all([load(), load(), load()]);
+    assert.equal(new Set(paths).size, 1);
+    assert.deepEqual([probes, exports], [1, 1]);
+    assert.equal(await load(), paths[0]);
+    now += 30_001;
+    await load();
+    assert.deepEqual([probes, exports], [2, 1]);
+    await load({ version: '0.180.0' });
+    assert.deepEqual([probes, exports], [2, 2]);
+    assert.equal(JSON.parse(readFileSync(paths[0], 'utf8')).models.length, 2);
+  });
+
+  test(`${dir}: discovery caches separate gateway providers and do not retain failed reads`, async t => {
+    const home = fixture(t), cache = {};
+    let probes = 0, exports = 0, available = false, limit = 96000;
+    const params = { ...request, home, models: [model], version: '0.177.4' };
+    const options = {
+      cache,
+      fetchImpl: async () => {
+        probes++;
+        return available ? Response.json({ data: [{ id: model, max_input_tokens: limit }] }) : new Response('', { status: 503 });
+      },
+      execute: async () => { exports++; return { stdout: JSON.stringify({ models: [bundled] }) }; },
+    };
+    const load = discovery => codexModelCatalog(home, params, { ...options, discovery });
+    assert.equal(await load('first-provider'), undefined);
+    available = true;
+    const first = await load('first-provider');
+    assert.equal(await load('first-provider'), first);
+    limit = 128000;
+    const second = await load('second-provider');
+    assert.notEqual(second, first);
+    assert.deepEqual([first, second].map(path => JSON.parse(readFileSync(path, 'utf8')).models.at(-1).context_window), [96000, 128000]);
+    assert.deepEqual([probes, exports], [3, 1]);
+  });
+
   test(`${dir}: Codex channel passes the actual model ids and merged catalog to app-server`, async t => {
     const home = fixture(t);
     t.after(() => closeAllCodexHubs());

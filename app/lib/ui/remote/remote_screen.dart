@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:dsh_remote/dsh_remote.dart' show normalizeGatewayRelayUrl;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -25,6 +24,7 @@ import '../../state/unified_hosts.dart';
 import '../account/account_widgets.dart' show AccountAvatar;
 import '../common/app_dialog.dart';
 import '../common/ask_ai.dart';
+import '../common/confirm_dialog.dart';
 import '../common/overview_card.dart';
 import '../common/status_chip.dart';
 import '../settings/settings_widgets.dart';
@@ -35,6 +35,7 @@ import '../web/web_view_page.dart';
 import '../workspace/text_prompt.dart';
 import 'devices_page.dart';
 import 'direct_host_form.dart';
+import 'edit_computer_sheet.dart';
 import 'host_key_dialog.dart';
 import 'host_removal.dart';
 import 'host_status.dart';
@@ -384,7 +385,18 @@ class _AccountCard extends ConsumerWidget {
         footer: available
             ? RelayCredit(server: server.isEmpty || server == 'dsh.r2049.cn' ? null : server)
             : Text(l10n.remoteUnavailable),
-        children: [_LoginCard(account: account, available: available, loading: async.isLoading && !async.hasValue)],
+        children: [
+          if (ref.watch(relayFollowsHostProvider))
+            SettingsTile(
+              key: const ValueKey('remote-follows-host'),
+              icon: AppIcons.computer,
+              tinted: false,
+              title: l10n.remoteRelaySignInTitle,
+              subtitle: account.error ?? l10n.remoteSignInOnDevices,
+            )
+          else
+            _LoginCard(account: account, available: available, loading: async.isLoading && !async.hasValue),
+        ],
       );
     }
     return OverviewCard(
@@ -397,17 +409,20 @@ class _AccountCard extends ConsumerWidget {
       subtitle: Text(
         [
           'DSH Remote',
-          if (user.provider case final p?) _providerName(p),
+          if (user.provider case final p? when !user.viaHost) _providerName(p),
           // A self-hosted server is worth naming; the official one goes without.
           if (account.server.isNotEmpty && account.server != 'dsh.r2049.cn') account.server,
         ].join(' · '),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
       ),
-      trailing: _EdgeTextButton(
-        label: l10n.remoteSignOut,
-        onPressed: () => _confirmLogout(context, ref.read(relayAccountProvider.notifier)),
-      ),
+      // Through this computer's host: signed out there, not here.
+      trailing: user.viaHost
+          ? null
+          : _EdgeTextButton(
+              label: l10n.remoteSignOut,
+              onPressed: () => _confirmLogout(context, ref.read(relayAccountProvider.notifier)),
+            ),
     );
   }
 
@@ -421,18 +436,13 @@ class _AccountCard extends ConsumerWidget {
 
   Future<void> _confirmLogout(BuildContext context, RelayAccountController notifier) async {
     final l10n = context.l10n;
-    final ok = await showAppDialog<bool>(
-      context: context,
-      builder: (dialog) => AlertDialog(
-        title: Text(l10n.remoteRelaySignOutTitle),
-        content: Text(l10n.remoteRelaySignOutBody),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(dialog, false), child: Text(l10n.commonCancel)),
-          FilledButton(onPressed: () => Navigator.pop(dialog, true), child: Text(l10n.remoteSignOut)),
-        ],
-      ),
+    final ok = await showConfirm(
+      context,
+      title: l10n.remoteRelaySignOutTitle,
+      body: l10n.remoteRelaySignOutBody,
+      action: l10n.remoteSignOut,
     );
-    if (ok == true) await notifier.logout();
+    if (ok) await notifier.logout();
   }
 }
 
@@ -482,6 +492,7 @@ class _ActiveCard extends ConsumerWidget {
     final needsTrust = needsRelayTrust || needsComputerRelayTrust;
     void reconnect() => ref.read(remoteConnectionProvider(active).notifier).retry();
 
+    final followsHost = ref.watch(relayFollowsHostProvider);
     Future<void> signInAgain() async {
       final backend = ref.read(relayBackendProvider);
       final signedIn = ref.read(relayAccountProvider).value?.loginMethod == RelayLoginMethod.password
@@ -542,7 +553,10 @@ class _ActiveCard extends ConsumerWidget {
               padding: const EdgeInsets.only(left: OverviewCard.inset, right: OverviewCard.inset - 12),
               child: LinkErrorBox(
                 error: error,
-                action: needsLogin
+                action: needsLogin && followsHost
+                    // Reading the account afresh has the host register the app again.
+                    ? (l10n.commonRetry, () => ref.invalidate(relayAccountProvider))
+                    : needsLogin
                     ? (l10n.remoteSignInAgain, signInAgain)
                     : direct != null && error.kind == HostLinkErrorKind.loginFailed
                     ? (
@@ -576,7 +590,6 @@ class _ActiveCard extends ConsumerWidget {
                                 matchedRelay;
                             final ok = await showAppDialog<bool>(
                               context: context,
-                              barrierDismissible: false,
                               builder: (_) => RelayTrustDialog(host: target, keyChanged: true),
                             );
                             if (ok != true) return;
@@ -599,7 +612,7 @@ class _ActiveCard extends ConsumerWidget {
               child: Row(
                 children: [
                   Expanded(child: Text(l10n.remoteErrRelaySignInExpired)),
-                  TextButton(onPressed: signInAgain, child: Text(l10n.remoteSignInAgain)),
+                  if (!followsHost) TextButton(onPressed: signInAgain, child: Text(l10n.remoteSignInAgain)),
                 ],
               ),
             )
@@ -773,10 +786,7 @@ Future<void> _editComputer(BuildContext context, WidgetRef ref, PairedComputer c
   final computers = ref.read(computersProvider.notifier);
   final hasToken = await computers.hasRelayToken(computer.id);
   if (!context.mounted) return;
-  final result = await showAppDialog<_EditComputerResult>(
-    context: context,
-    builder: (_) => _EditComputerDialog(computer: computer, hasToken: hasToken),
-  );
+  final result = await showEditComputerSheet(context, computer, hasToken: hasToken);
   if (result == null) return;
   if (result.remove) {
     if (context.mounted) await removePairedComputer(context, ref, computer);
@@ -800,183 +810,6 @@ Future<void> _editComputer(BuildContext context, WidgetRef ref, PairedComputer c
         ?..hideCurrentSnackBar()
         ..showSnackBar(SnackBar(content: Text(l10n.commonSaveFailedRetry)));
     }
-  }
-}
-
-class _EditComputerResult {
-  const _EditComputerResult.save({
-    required this.name,
-    this.relay,
-    this.clearRelay = false,
-    this.relayToken,
-    this.clearToken = false,
-  }) : remove = false;
-
-  const _EditComputerResult.remove()
-    : remove = true,
-      name = '',
-      relay = null,
-      clearRelay = false,
-      relayToken = null,
-      clearToken = false;
-
-  final bool remove;
-  final String name;
-  final String? relay;
-  final bool clearRelay;
-  final String? relayToken;
-  final bool clearToken;
-}
-
-class _EditComputerDialog extends StatefulWidget {
-  const _EditComputerDialog({required this.computer, required this.hasToken});
-
-  final PairedComputer computer;
-  final bool hasToken;
-
-  @override
-  State<_EditComputerDialog> createState() => _EditComputerDialogState();
-}
-
-class _EditComputerDialogState extends State<_EditComputerDialog> {
-  late final _name = TextEditingController(text: widget.computer.name);
-  late final _url = TextEditingController(text: widget.computer.relay ?? '');
-  final _token = TextEditingController();
-  bool _obscureToken = true;
-  bool _clearToken = false;
-  String? _urlError;
-
-  @override
-  void dispose() {
-    _name.dispose();
-    _url.dispose();
-    _token.dispose();
-    super.dispose();
-  }
-
-  void _save() {
-    final rawUrl = _url.text.trim();
-    String? normalized;
-    if (rawUrl.isNotEmpty) {
-      try {
-        normalized = normalizeGatewayRelayUrl(rawUrl);
-      } on ArgumentError {
-        setState(() => _urlError = context.l10n.desktopRelayInvalidUrl);
-        return;
-      }
-    }
-    final rawToken = _token.text.trim();
-    Navigator.pop(
-      context,
-      _EditComputerResult.save(
-        name: _name.text,
-        relay: normalized,
-        clearRelay: normalized == null,
-        relayToken: rawToken.isNotEmpty ? rawToken : null,
-        clearToken: _clearToken && rawToken.isEmpty,
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final l10n = context.l10n, colors = DshColors.of(context);
-    return AlertDialog(
-      title: Text(widget.computer.name),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 420),
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              TextField(
-                key: const ValueKey('computer-edit-name'),
-                controller: _name,
-                textInputAction: TextInputAction.next,
-                decoration: InputDecoration(labelText: l10n.computerRename),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                key: const ValueKey('computer-edit-relay-url'),
-                controller: _url,
-                keyboardType: TextInputType.url,
-                autocorrect: false,
-                enableSuggestions: false,
-                textInputAction: TextInputAction.next,
-                style: AppType.mono(size: 13.5),
-                onChanged: (_) {
-                  if (_urlError != null) setState(() => _urlError = null);
-                },
-                decoration: InputDecoration(
-                  labelText: l10n.computerRelayUrlLabel,
-                  hintText: l10n.desktopRelayUrlHint,
-                  helperText: l10n.computerRelayUrlHelp,
-                  helperMaxLines: 2,
-                  errorText: _urlError,
-                  errorMaxLines: 2,
-                ),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                key: const ValueKey('computer-edit-relay-token'),
-                controller: _token,
-                obscureText: _obscureToken,
-                autocorrect: false,
-                enableSuggestions: false,
-                onChanged: (value) {
-                  if (value.isNotEmpty && _clearToken) setState(() => _clearToken = false);
-                },
-                onSubmitted: (_) => _save(),
-                decoration: InputDecoration(
-                  labelText: l10n.computerRelayTokenLabel,
-                  hintText: _clearToken
-                      ? l10n.desktopRelayTokenWillClear
-                      : widget.hasToken
-                      ? l10n.desktopRelayTokenKeepHint
-                      : l10n.desktopRelayTokenHint,
-                  suffixIcon: IconButton(
-                    tooltip: _obscureToken ? l10n.remoteShow : l10n.commonHide,
-                    icon: Icon(_obscureToken ? AppIcons.showSecret : AppIcons.hideSecret, size: 18),
-                    onPressed: () => setState(() => _obscureToken = !_obscureToken),
-                  ),
-                ),
-              ),
-              if (widget.hasToken && !_clearToken) ...[
-                const SizedBox(height: 4),
-                Align(
-                  alignment: AlignmentDirectional.centerEnd,
-                  child: TextButton(
-                    key: const ValueKey('computer-edit-relay-token-clear'),
-                    style: TextButton.styleFrom(
-                      foregroundColor: colors.danger,
-                      minimumSize: const Size(0, 30),
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    onPressed: () => setState(() {
-                      _clearToken = true;
-                      _token.clear();
-                    }),
-                    child: Text(l10n.desktopRelayTokenClear),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-      actions: [
-        TextButton(
-          style: TextButton.styleFrom(foregroundColor: colors.danger),
-          onPressed: () => Navigator.pop(context, const _EditComputerResult.remove()),
-          child: Text(l10n.computerRemove),
-        ),
-        TextButton(onPressed: () => Navigator.pop(context), child: Text(l10n.commonCancel)),
-        FilledButton(key: const ValueKey('computer-edit-save'), onPressed: _save, child: Text(l10n.commonSave)),
-      ],
-    );
   }
 }
 

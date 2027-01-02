@@ -91,6 +91,28 @@ class _Socket extends StreamView<dynamic> implements WebSocket {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+/// The feed's data frames come [gap] apart; everything else at once.
+class _SlowSocket extends StreamView<dynamic> implements WebSocket {
+  _SlowSocket(this.inner, Duration gap)
+    : super(
+        inner.asyncMap((data) async {
+          if ((data as String).startsWith('["data"')) await Future<void>.delayed(gap);
+          return data;
+        }),
+      );
+
+  final _Socket inner;
+
+  @override
+  void add(dynamic data) => inner.add(data);
+
+  @override
+  Future<void> close([int? code, String? reason]) => inner.close();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class _Host {
   _Host({this.links = true});
 
@@ -176,6 +198,60 @@ void main() {
     final again = await channel.attach(key);
     expect(texts(again.events), ['work', 'start 2', 'end 2', 'start 3']);
     expect(again.history, isNull);
+  });
+
+  test('source cursors page before the live feed and survive reattachment', () async {
+    final host = _Host(), channel = host.channel(), pushed = <Object?>[];
+    host.say('tail');
+    host.attachFields = {
+      'instanceId': 'current',
+      'history': {'epoch': host.node.feed('s/$key').epoch, 'before': 1, 'sourceCursor': 'page-one'},
+    };
+    channel.pushes.listen((push) {
+      if (push is AgentEventsPush) pushed.addAll(texts(push.events));
+    });
+    final first = await channel.attach(key);
+    final cursor = first.history!;
+    expect(cursor.sourceCursor, 'page-one');
+    host.earlier = Completer();
+    final pending = channel.earlier(first.session, cursor);
+    host.say('during');
+    host.earlier!.complete({
+      'events': [
+        {'type': 'notice', 'text': 'older'},
+      ],
+      'history': {'epoch': cursor.epoch, 'before': 1, 'sourceCursor': 'page-two'},
+    });
+    final page = await pending;
+    expect(host.requests.last['sourceCursor'], 'page-one');
+    expect(page.history?.sourceCursor, 'page-two');
+    await channel.detach(key);
+    final again = await channel.attach(key);
+    expect(again.history?.sourceCursor, 'page-two');
+    expect(texts(again.events), ['older', 'tail', 'during']);
+    host.earlier = Completer()
+      ..complete({
+        'events': [
+          {'type': 'notice', 'text': 'oldest'},
+        ],
+      });
+    final last = await channel.earlier(again.session, again.history!);
+    expect(host.requests.last['sourceCursor'], 'page-two');
+    expect(last.history, isNull);
+    expect(texts(last.prepend(again.history!, again.events)), ['oldest', 'older', 'tail', 'during']);
+    expect(pushed, isNot(contains('older')));
+    expect(pushed, isNot(contains('oldest')));
+  });
+
+  test('an unchanged source cursor is rejected instead of repeating the same page', () async {
+    final host = _Host(), channel = host.channel();
+    host.say('tail');
+    final history = {'epoch': host.node.feed('s/$key').epoch, 'before': 1, 'sourceCursor': 'same'};
+    host.attachFields = {'instanceId': 'current', 'history': history};
+    final view = await channel.attach(key);
+    host.earlier = Completer()..complete({'events': [], 'history': history});
+    await expectLater(channel.earlier(view.session, view.history!), throwsA(isA<DshProtocolException>()));
+    expect((await channel.attach(key)).history?.sourceCursor, 'same');
   });
 
   test('windowed first attach keeps the tail live and a reconnect keeps the older pages too', () async {
@@ -724,7 +800,7 @@ void main() {
       for (var i = 0; i < 2; i++) {
         unawaited(channel.attach(key).then<void>((_) => fail('unexpected feed'), onError: errors.add));
       }
-      clock.elapse(const Duration(seconds: 91));
+      clock.elapse(const Duration(seconds: 31));
       expect(errors, hasLength(2));
       expect(
         errors,
@@ -736,6 +812,41 @@ void main() {
       clock.elapse(Duration.zero);
       expect(texts(attachment!.events), ['history']);
       expect(host.ops, ['link', 'attach', 'attach', 'attach']);
+      unawaited(channel.dispose());
+      clock.flushMicrotasks();
+    });
+  });
+
+  test('a log still arriving on a slow line is not a stalled one', () {
+    fakeAsync((clock) {
+      final host = _Host();
+      for (var i = 0; i < 6; i++) {
+        host.say('$i' * 16 * 1024);
+      }
+      final channel = AgentChannel(
+        () async => _SlowSocket(host.socket = _Socket(host), const Duration(seconds: 12)),
+      );
+      AgentAttachment? attachment;
+      unawaited(channel.attach(key).then((a) => attachment = a));
+      clock.elapse(const Duration(seconds: 40));
+      expect(attachment, isNull);
+      clock.elapse(const Duration(minutes: 3));
+      expect(attachment!.events, hasLength(6));
+      unawaited(channel.dispose());
+      clock.flushMicrotasks();
+    });
+  });
+
+  test('a Host that never answers an attach is given up after 30 seconds', () {
+    fakeAsync((clock) {
+      final host = _Host()..attachGate = Completer<void>();
+      final channel = AgentChannel(() async => host.socket = _Socket(host));
+      Object? error;
+      unawaited(channel.attach(key).then<void>((_) => fail('no answer came'), onError: (Object e) => error = e));
+      clock.elapse(const Duration(seconds: 29));
+      expect(error, isNull);
+      clock.elapse(const Duration(seconds: 2));
+      expect(error, isA<DshTransportException>().having((e) => e.message, 'message', contains('timed out')));
       unawaited(channel.dispose());
       clock.flushMicrotasks();
     });
