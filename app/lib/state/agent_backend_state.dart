@@ -689,9 +689,11 @@ class AgentChatController extends Notifier<AgentChatView> {
     final channel = client.openAgentChannel();
     _channel = channel;
     _pushes = channel.pushes.listen(_onPush);
+    final kicks = ref.read(networkKicksProvider).listen((_) => unawaited(channel.checkConnection()));
     final lifecycle = AppLifecycleListener(onResume: () => unawaited(_reattach()), onPause: _park);
     ref.onDispose(() {
       lifecycle.dispose();
+      unawaited(kicks.cancel());
       _retryTimer?.cancel();
       _cancelFlush();
       _save();
@@ -1007,10 +1009,16 @@ class AgentChatController extends Notifier<AgentChatView> {
         state = _view(session: null, saved: saved, connected: false);
         if (!_reattaching) _retry(const Duration(seconds: 2));
       case _Problem.timeout:
-        // A slow history fetch can time out on a healthy link. Let the user
-        // retry it explicitly rather than repeatedly starting another fetch.
+        // A manual history read can be slow on a healthy link. An automatic
+        // reattach still owes the existing conversation a successful attachment.
         _again = () => _open(saved, _generation, wake: wake);
-        state = _view(session: null, saved: saved, connected: true, error: appL10n.agentOpenTimeout, retryable: true);
+        state = _view(
+          session: null,
+          saved: saved,
+          connected: !_reattaching,
+          error: appL10n.agentOpenTimeout,
+          retryable: true,
+        );
       case _Problem.gone when _backend != 'codex':
         unawaited(_remember(null));
         _cache.drop(_hostKey, '$_backend/${saved.sessionId}');
@@ -2347,6 +2355,7 @@ _Problem _problemOf(String backend, Object error) {
     }
     return _Problem.other;
   }
+  if (error is DshTransportException && error.timeoutStage == DshHttpTimeoutStage.opening) return _Problem.offline;
   if (error is TimeoutException || (error is DshTransportException && error.message.contains('timed out'))) {
     return _Problem.timeout;
   }

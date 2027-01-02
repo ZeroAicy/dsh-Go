@@ -146,6 +146,8 @@ follow 断开只结束这个观察者，终端继续存在；新的 attachmentId
 
 ## 外部 Agent 的 Remote 通道
 
+已有直连 WebSocket 可发送 `{id,op:"ping"}`，成功返回 `{id,ok:true,result:{}}`。该操作只验证通道，不读取配置、扫描或启动后端，也不调用上游。App 在网络变化、回到前台或请求回执超时时核验已建立的会话通道，5 秒无回执则断开并重新挂接原会话，不重放输入；握手超时和自动重连中的 attach 超时继续重试，手动读取在通道仍有响应时保留单次超时；旧 Host 的 `unknown-op` 回执也能证明通道可用。
+
 `AgentBackendsApi` 与 `AgentChannel` 在 HTTP 载体上走桥路由，在 Remote 载体上走下面三个 Gateway 端点。三者都只认 `ctx.invocation.peer` 为未撤销的 owner，请求里的身份字段不算数；HTTP、WebSocket 与 Remote 共用插件生命周期内的同一个 hub（`agents/remote.js`）。
 
 | 端点 | wire args | 返回值与副作用 | Dart 分类 |

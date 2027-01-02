@@ -241,6 +241,8 @@ DeepSeek 对话导入由 `packages/dsh_client/lib/src/deepseek_import_api.dart` 
 
 ### 2.4 引擎桥路由家族（`/dsh-go/v1/*`）
 
+App 的外部 Agent 会话在网络变化、回到前台或请求回执超时时，对已有直连 WebSocket 发送 `ping` 核验；5 秒内没有回执则释放旧通道，沿原重连流程重新 attach，输入不重放。WebSocket 握手超时同样按失联重连，自动重连中的 attach 超时也保留重试；手动历史读取在通道仍响应时保留单次超时提示。旧 Host 返回 `unknown-op` 仍视为连接有效，Remote 载体沿用自身恢复逻辑。回归见 `packages/dsh_client/test/agent_channel_connection_test.dart`、`app/test/agents/agent_permissions_state_test.dart`。
+
 > 统一分派入口在 `runtime/bridge/dsh-go-bridge/lib/index.js`（同时声明 `CAPABILITIES`）；完整字段与错误码契约见 [`docs/design/bridge-contract.md`](design/bridge-contract.md)。
 
 | 路由家族 | 桥接实现入口 | 客户端 / App 消费入口 |

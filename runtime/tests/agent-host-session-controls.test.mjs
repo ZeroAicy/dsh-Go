@@ -36,6 +36,11 @@ function fixture(t, Hub, commands, run) {
 }
 
 for (const [name, Hub, commands, run] of [['host', HostHub, hostCommands, hostRun], ['bridge', BridgeHub, bridgeCommands, bridgeRun]]) {
+  test(`${name}: channel ping never reads or starts an agent`, async () => {
+    const hub = new Proxy({}, { get() { throw new Error('ping accessed the agent hub'); } });
+    assert.deepEqual(ok(await run(commands(hub), { op: 'ping' })), {});
+  });
+
   test(`${name}: live status reports instance start, activity and attached observer count`, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: 1000 });
     const f = fixture(t, Hub, commands, run);

@@ -148,6 +148,7 @@ export function createAgentCommands(hub, {
   }
 
   return {
+    ping() { return {}; },
     /** `defaults`: agent -> {model?, mode?, effort?}, for sessions agents open for each other. */
     async 'peer-defaults'(message) {
       const { defaults } = message;

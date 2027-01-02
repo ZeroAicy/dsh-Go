@@ -66,6 +66,7 @@ class _FakeAgentServer {
   final requests = <Map<String, Object?>>[];
   final handlers = <String, void Function(Map<String, Object?> req, _AgentSocket socket)>{};
   _AgentSocket? lastSocket;
+  Object? connectFailure;
 
   DshClient client() => DshClient(_FakeAgentConn(this));
 }
@@ -75,8 +76,10 @@ class _FakeAgentConn extends DshConnection {
   final _FakeAgentServer server;
 
   @override
-  Future<WebSocket> connectWebSocket(String path, {Duration? timeout}) async =>
-      server.lastSocket = _AgentSocket(server);
+  Future<WebSocket> connectWebSocket(String path, {Duration? timeout}) async {
+    if (server.connectFailure case final error?) throw error;
+    return server.lastSocket = _AgentSocket(server);
+  }
 }
 
 class _FixedChoice extends AgentBackendChoiceController {
@@ -221,6 +224,99 @@ void main() {
     });
     expect(await controller.send('never retry automatically'), isTrue);
     expect(container.read(agentChatProvider).error, appL10n.agentSubmitUnsure);
+  });
+
+  test('network and resume kicks verify the existing agent channel without opening another chat', () async {
+    const host = HostRef.ssh('network-check');
+    SharedPreferences.setMockInitialValues({});
+    final dir = await Directory.systemTemp.createTemp('agent_network_');
+    addTearDown(() => dir.delete(recursive: true));
+    final cache = AgentTranscriptCache(root: () async => dir);
+    addTearDown(cache.flush);
+    final server = _FakeAgentServer();
+    server.handlers['open'] = (request, socket) => socket.push({
+      'id': request['id'], 'ok': true, 'result': _attachment('codex', 'network'),
+    });
+    final client = server.client();
+    addTearDown(client.close);
+    final kicks = StreamController<void>.broadcast(sync: true);
+    addTearDown(kicks.close);
+    final connection = HostConnection(client: client, isLocal: false, kind: HostKind.ssh, hostId: host.id);
+    final container = ProviderContainer(
+      overrides: [
+        activeHostProvider.overrideWith(() => _FixedHost(host)),
+        activeAgentBackendProvider.overrideWithValue('codex'),
+        agentTranscriptCacheProvider.overrideWithValue(cache),
+        networkKicksProvider.overrideWithValue(kicks.stream),
+        activeConnectionProvider.overrideWithValue(AsyncData(connection)),
+        agentBackendsConnectionProvider.overrideWithValue(connection),
+      ],
+    );
+    addTearDown(container.dispose);
+    final controller = container.read(agentChatProvider.notifier);
+    await pumpEventQueue();
+    await controller.startForModelSelection();
+    expect(container.read(agentChatProvider).sessionId, 'network');
+    kicks.add(null);
+    await pumpEventQueue();
+    expect(server.requests.where((request) => request['op'] == 'ping'), hasLength(1));
+    expect(server.requests.where((request) => request['op'] == 'open'), hasLength(1));
+    expect(server.requests.where((request) => request['op'] == 'submit'), isEmpty);
+    expect(container.read(agentChatProvider).connected, isTrue);
+  });
+
+  test('initial and reconnect timeouts keep the same Codex session without resending input', () async {
+    const host = HostRef.ssh('upgrade-timeout');
+    SharedPreferences.setMockInitialValues({
+      'agent_session.ssh.upgrade-timeout.codex': jsonEncode({'sessionId': 'saved', 'cwd': '/work', 'title': 'Kept'}),
+    });
+    final dir = await Directory.systemTemp.createTemp('agent_upgrade_');
+    addTearDown(() => dir.delete(recursive: true));
+    final cache = AgentTranscriptCache(root: () async => dir);
+    addTearDown(cache.flush);
+    final server = _FakeAgentServer()
+      ..connectFailure = const DshTransportException('WebSocket connect timed out', null, DshHttpTimeoutStage.opening);
+    server.handlers['attach'] = (request, socket) =>
+        socket.push({'id': request['id'], 'ok': true, 'result': _attachment('codex', 'saved')});
+    final client = server.client();
+    addTearDown(client.close);
+    final connection = HostConnection(client: client, isLocal: false, kind: HostKind.ssh, hostId: host.id);
+    final container = ProviderContainer(
+      overrides: [
+        activeHostProvider.overrideWith(() => _FixedHost(host)),
+        activeAgentBackendProvider.overrideWithValue('codex'),
+        agentTranscriptCacheProvider.overrideWithValue(cache),
+        networkKicksProvider.overrideWithValue(const Stream.empty()),
+        activeConnectionProvider.overrideWithValue(AsyncData(connection)),
+        agentBackendsConnectionProvider.overrideWithValue(connection),
+      ],
+    );
+    addTearDown(container.dispose);
+    container.read(agentChatProvider);
+    await pumpEventQueue();
+    expect(container.read(agentChatProvider).sessionId, 'saved');
+    expect(container.read(agentChatProvider).connected, isFalse);
+    expect(container.read(agentChatProvider).error, isNull);
+    server.connectFailure = null;
+    await Future<void>.delayed(const Duration(milliseconds: 2100));
+    await pumpEventQueue();
+    expect(container.read(agentChatProvider).sessionId, 'saved');
+    expect(container.read(agentChatProvider).connected, isTrue);
+    expect(server.requests.where((request) => request['op'] == 'attach'), hasLength(1));
+    server.connectFailure = TimeoutException('local test connection stalled');
+    await server.lastSocket!.close();
+    await Future<void>.delayed(const Duration(milliseconds: 2100));
+    await pumpEventQueue();
+    expect(container.read(agentChatProvider).sessionId, 'saved');
+    expect(container.read(agentChatProvider).connected, isFalse);
+    expect(container.read(agentChatProvider).error, appL10n.agentOpenTimeout);
+    server.connectFailure = null;
+    await Future<void>.delayed(const Duration(milliseconds: 4100));
+    await pumpEventQueue();
+    expect(container.read(agentChatProvider).sessionId, 'saved');
+    expect(container.read(agentChatProvider).connected, isTrue);
+    expect(server.requests.where((request) => request['op'] == 'attach'), hasLength(2));
+    expect(server.requests.where((request) => ['submit', 'open', 'resume'].contains(request['op'])), isEmpty);
   });
 
   test('Codex retains the same chat on refused resume, retry and refused deletion', () async {

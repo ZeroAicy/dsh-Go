@@ -997,6 +997,7 @@ class AgentChannel {
   final _detachSeq = <String, int>{};
   final _forking = <String, Future<String>>{};
   Future<WebSocket>? _socket;
+  WebSocket? _connectedSocket;
   var _nextId = 1;
   var _closed = false;
 
@@ -1592,6 +1593,7 @@ class AgentChannel {
     final remote = _remote;
     if (remote != null) return remote.request(op, args, timeout: timeout);
     final socket = await (_socket ??= _open());
+    if (_closed) throw const DshClosedException('agent channel closed');
     final id = _nextId++;
     final reply = Completer<Object?>();
     _pending[id] = reply;
@@ -1599,6 +1601,10 @@ class AgentChannel {
     try {
       return await reply.future.timeout(timeout);
     } on TimeoutException {
+      if (op != 'ping') {
+        await checkConnection();
+        if (!identical(_connectedSocket, socket)) throw const DshTransportException('agent channel dropped');
+      }
       throw DshTransportException('agent channel: $op timed out');
     } finally {
       _pending.remove(id);
@@ -1607,8 +1613,20 @@ class AgentChannel {
 
   Future<WebSocket> _open() async {
     try {
-      final socket = await _connect!();
-      socket.listen(_receive, onDone: _down, onError: (Object _) => _down(), cancelOnError: true);
+      final socket = await Future<WebSocket>.sync(_connect!);
+      if (_closed) {
+        unawaited(socket.close().catchError((_) {}));
+        throw const DshClosedException('agent channel closed');
+      }
+      _connectedSocket = socket;
+      socket.listen(
+        (data) {
+          if (identical(_connectedSocket, socket)) _receive(data);
+        },
+        onDone: () => _down(socket),
+        onError: (Object _) => _down(socket),
+        cancelOnError: true,
+      );
       return socket;
     } catch (_) {
       _socket = null;
@@ -1645,7 +1663,25 @@ class AgentChannel {
     }
   }
 
-  void _down() {
+  /// Recheck an existing direct channel after a network change or resume.
+  /// A half-open socket can otherwise keep accepting writes until its heartbeat.
+  Future<void> checkConnection({Duration timeout = const Duration(seconds: 5)}) async {
+    final socket = _connectedSocket;
+    if (_closed || socket == null) return;
+    try {
+      await request('ping', const {}, timeout: timeout);
+    } on DshRemoteException {
+      // Even an older Host's unknown-op reply proves the channel is alive.
+    } catch (_) {
+      if (!identical(_connectedSocket, socket)) return;
+      _down(socket);
+      unawaited(socket.close().catchError((_) {}));
+    }
+  }
+
+  void _down(WebSocket socket) {
+    if (!identical(_connectedSocket, socket)) return;
+    _connectedSocket = null;
     _socket = null;
     _linked = null;
     _linkedValue = null;
@@ -1659,10 +1695,11 @@ class AgentChannel {
 
   Future<void> dispose() async {
     _closed = true;
+    final socket = _socket;
+    if (_connectedSocket case final connected?) _down(connected);
+    _socket = null;
     _feeds.dispose();
     await _remote?.dispose();
-    final socket = _socket;
-    _socket = null;
     try {
       await (await socket)?.close();
     } catch (_) {
