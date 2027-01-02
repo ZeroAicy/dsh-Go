@@ -1286,6 +1286,8 @@
   "agentSuggestChanges": "最近の変更を確認",
   "agentSuggestChangesHint": "コミットとローカル編集",
   "agentSuggestChangesPrompt": "このリポジトリの最近のコミットと未コミットの変更を確認し、何を進めているかを要約して、明らかな問題点があれば指摘してください。",
+  "terminalUbuntuEnvironment": "Ubuntu",
+  "terminalUbuntuHint": "この端末の Ubuntu 環境。エンジンの起動が必要です",
   "systemTerminalTitle": "Android System Shell",
   "systemTerminalHint": "アプリの権限で /system/bin/sh を実行。Ubuntu や Root は不要です",
   "androidShellTitle": "Android Shell",

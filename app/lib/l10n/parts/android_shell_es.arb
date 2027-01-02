@@ -1,4 +1,6 @@
 {
+  "terminalUbuntuEnvironment": "Ubuntu",
+  "terminalUbuntuHint": "Entorno Ubuntu local; requiere iniciar el motor",
   "systemTerminalTitle": "Android System Shell",
   "systemTerminalHint": "Usa /system/bin/sh como la aplicación, sin Ubuntu ni acceso root",
   "androidShellTitle": "Android Shell",

@@ -1,4 +1,6 @@
 {
+  "terminalUbuntuEnvironment": "Ubuntu",
+  "terminalUbuntuHint": "Локальная среда Ubuntu; требуется запущенный движок",
   "systemTerminalTitle": "Android System Shell",
   "systemTerminalHint": "Запуск /system/bin/sh с правами приложения, без Ubuntu и root",
   "androidShellTitle": "Android Shell",

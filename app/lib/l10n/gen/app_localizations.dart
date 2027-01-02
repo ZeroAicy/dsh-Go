@@ -7819,6 +7819,18 @@ abstract class L10n {
   /// **'看看这个仓库最近的提交和还没提交的改动，概括一下在做什么，指出明显的问题。'**
   String get agentSuggestChangesPrompt;
 
+  /// No description provided for @terminalUbuntuEnvironment.
+  ///
+  /// In zh, this message translates to:
+  /// **'Ubuntu'**
+  String get terminalUbuntuEnvironment;
+
+  /// No description provided for @terminalUbuntuHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'本机 Ubuntu 环境，需要启动引擎'**
+  String get terminalUbuntuHint;
+
   /// No description provided for @systemTerminalTitle.
   ///
   /// In zh, this message translates to:

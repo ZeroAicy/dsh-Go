@@ -1,4 +1,6 @@
 {
+  "terminalUbuntuEnvironment": "Ubuntu",
+  "terminalUbuntuHint": "이 기기의 Ubuntu 환경. 엔진이 실행 중이어야 합니다",
   "systemTerminalTitle": "Android System Shell",
   "systemTerminalHint": "Ubuntu나 루트 권한 없이 앱 권한으로 /system/bin/sh 실행",
   "androidShellTitle": "Android Shell",

@@ -4222,6 +4222,12 @@ class L10nZh extends L10n {
   String get agentSuggestChangesPrompt => '看看这个仓库最近的提交和还没提交的改动，概括一下在做什么，指出明显的问题。';
 
   @override
+  String get terminalUbuntuEnvironment => 'Ubuntu';
+
+  @override
+  String get terminalUbuntuHint => '本机 Ubuntu 环境，需要启动引擎';
+
+  @override
   String get systemTerminalTitle => 'Android System Shell';
 
   @override

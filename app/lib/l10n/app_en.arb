@@ -1286,6 +1286,8 @@
   "agentSuggestChanges": "Review changes",
   "agentSuggestChangesHint": "Commits and local edits",
   "agentSuggestChangesPrompt": "Look at this repository's recent commits and uncommitted changes, sum up what is being worked on, and point out any obvious problems.",
+  "terminalUbuntuEnvironment": "Ubuntu",
+  "terminalUbuntuHint": "Local Ubuntu environment; requires the engine to be running",
   "systemTerminalTitle": "Android System Shell",
   "systemTerminalHint": "Run /system/bin/sh as the app, without Ubuntu or root access",
   "androidShellTitle": "Android Shell",

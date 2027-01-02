@@ -4227,6 +4227,12 @@ class L10nJa extends L10n {
   String get agentSuggestChangesPrompt => 'このリポジトリの最近のコミットと未コミットの変更を確認し、何を進めているかを要約して、明らかな問題点があれば指摘してください。';
 
   @override
+  String get terminalUbuntuEnvironment => 'Ubuntu';
+
+  @override
+  String get terminalUbuntuHint => 'この端末の Ubuntu 環境。エンジンの起動が必要です';
+
+  @override
   String get systemTerminalTitle => 'Android System Shell';
 
   @override

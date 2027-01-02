@@ -1286,6 +1286,8 @@
   "agentSuggestChanges": "Проверь последние правки",
   "agentSuggestChangesHint": "Коммиты и локальные изменения",
   "agentSuggestChangesPrompt": "Посмотри последние коммиты и незакоммиченные изменения в этом репозитории, кратко опиши, над чем идёт работа, и укажи на явные проблемы.",
+  "terminalUbuntuEnvironment": "Ubuntu",
+  "terminalUbuntuHint": "Локальная среда Ubuntu; требуется запущенный движок",
   "systemTerminalTitle": "Android System Shell",
   "systemTerminalHint": "Запуск /system/bin/sh с правами приложения, без Ubuntu и root",
   "androidShellTitle": "Android Shell",

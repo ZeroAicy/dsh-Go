@@ -2548,6 +2548,8 @@
   "agentSuggestChanges": "看看最近的改动",
   "agentSuggestChangesHint": "提交和本地修改",
   "agentSuggestChangesPrompt": "看看这个仓库最近的提交和还没提交的改动，概括一下在做什么，指出明显的问题。",
+  "terminalUbuntuEnvironment": "Ubuntu",
+  "terminalUbuntuHint": "本机 Ubuntu 环境，需要启动引擎",
   "systemTerminalTitle": "Android System Shell",
   "systemTerminalHint": "以应用身份运行 /system/bin/sh，无需启动 Ubuntu 或授权 Root",
   "androidShellTitle": "Android Shell",

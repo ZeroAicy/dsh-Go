@@ -66,6 +66,7 @@ import '../safe_mode/safe_mode_banner.dart';
 import '../settings/appearance/icon_shortcut_sheet.dart' show showIconShortcutSheet;
 import '../settings/settings_widgets.dart' show SettingsTile;
 import '../share/share_entry.dart';
+import '../terminal/terminal_open.dart' show openTerminalPicker;
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 import '../workspace/text_prompt.dart';
@@ -213,6 +214,25 @@ class SessionsDrawer extends ConsumerWidget {
                 ),
               ),
       ),
+      if (!selecting)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(10, 0, 10, 6),
+          child: TextButton.icon(
+            key: const ValueKey('drawer-terminal'),
+            style: TextButton.styleFrom(
+              alignment: Alignment.centerLeft,
+              minimumSize: const Size.fromHeight(44),
+              foregroundColor: Theme.of(context).colorScheme.onSurface,
+              shape: Squircle.border(AppShape.md),
+            ),
+            icon: const Icon(AppIcons.terminal, size: 20),
+            label: Text(context.l10n.botsTerminal),
+            onPressed: () {
+              unawaited(openTerminalPicker(context, ref, sessionId: ref.read(currentSessionProvider)));
+              Future<void>.delayed(AppMotion.slow, onClose);
+            },
+          ),
+        ),
       SafeModeBanner(
         padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
         onDetails: () => onOpen(DrawerDestination.engine),

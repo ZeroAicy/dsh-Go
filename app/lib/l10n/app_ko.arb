@@ -1286,6 +1286,8 @@
   "agentSuggestChanges": "최근 변경 사항 검토",
   "agentSuggestChangesHint": "커밋 및 로컬 수정 사항",
   "agentSuggestChangesPrompt": "이 저장소의 최근 커밋과 아직 커밋되지 않은 변경 사항을 살펴보고 어떤 작업이 진행 중인지 요약한 뒤, 눈에 띄는 문제가 있다면 짚어 주세요.",
+  "terminalUbuntuEnvironment": "Ubuntu",
+  "terminalUbuntuHint": "이 기기의 Ubuntu 환경. 엔진이 실행 중이어야 합니다",
   "systemTerminalTitle": "Android System Shell",
   "systemTerminalHint": "Ubuntu나 루트 권한 없이 앱 권한으로 /system/bin/sh 실행",
   "androidShellTitle": "Android Shell",

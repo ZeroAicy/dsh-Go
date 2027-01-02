@@ -1286,6 +1286,8 @@
   "agentSuggestChanges": "Revisa cambios recientes",
   "agentSuggestChangesHint": "Commits y ediciones locales",
   "agentSuggestChangesPrompt": "Revisa los commits recientes y los cambios sin confirmar de este repositorio, resume en qué se está trabajando y señala los problemas evidentes.",
+  "terminalUbuntuEnvironment": "Ubuntu",
+  "terminalUbuntuHint": "Entorno Ubuntu local; requiere iniciar el motor",
   "systemTerminalTitle": "Android System Shell",
   "systemTerminalHint": "Usa /system/bin/sh como la aplicación, sin Ubuntu ni acceso root",
   "androidShellTitle": "Android Shell",

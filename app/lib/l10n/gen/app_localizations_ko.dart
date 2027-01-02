@@ -4232,6 +4232,12 @@ class L10nKo extends L10n {
       '이 저장소의 최근 커밋과 아직 커밋되지 않은 변경 사항을 살펴보고 어떤 작업이 진행 중인지 요약한 뒤, 눈에 띄는 문제가 있다면 짚어 주세요.';
 
   @override
+  String get terminalUbuntuEnvironment => 'Ubuntu';
+
+  @override
+  String get terminalUbuntuHint => '이 기기의 Ubuntu 환경. 엔진이 실행 중이어야 합니다';
+
+  @override
   String get systemTerminalTitle => 'Android System Shell';
 
   @override

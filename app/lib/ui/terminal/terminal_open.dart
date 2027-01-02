@@ -9,11 +9,26 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
 import '../../root/root_terminal_backend.dart' show rootTerminalOwner;
+import '../../state/android_features.dart';
 import '../../state/root_state.dart';
 import '../../state/sessions_state.dart';
 import '../../state/terminal_state.dart';
 import '../common/risk_notice.dart';
 import 'terminal_page.dart';
+import 'terminal_environment_picker.dart';
+
+Future<void> openTerminalPicker(BuildContext context, WidgetRef ref, {String? sessionId}) async {
+  if (ref.read(operatingSystemProvider) == 'android') {
+    final choice = await showTerminalEnvironmentPicker(context, ref);
+    if (choice == null || !context.mounted) return;
+    if (choice == TerminalEnvironmentChoice.android) {
+      unawaited(Navigator.of(context).push(TerminalPage.systemShell()));
+      return;
+    }
+  }
+  if (!context.mounted) return;
+  await openTerminal(context, ref, sessionId: sessionId);
+}
 
 /// [path] as one word for a POSIX shell.
 String shellQuoted(String path) => "'${path.replaceAll("'", r"'\''")}'";
@@ -29,6 +44,7 @@ Future<void> openTerminal(
   String? sessionId,
   String? cwd,
   String? command,
+  bool newTab = false,
 }) async {
   final navigator = Navigator.of(context);
   final messenger = ScaffoldMessenger.maybeOf(context);
@@ -38,7 +54,7 @@ Future<void> openTerminal(
     final onHost = await ref.read(hostTerminalsProvider.future).catchError((Object _) => false);
     if (!navigator.mounted) return;
     if (onHost) {
-      unawaited(navigator.push(TerminalPage.route(hostTerminalOwner, input: typed, cwd: folder)));
+      unawaited(navigator.push(TerminalPage.route(hostTerminalOwner, input: typed, cwd: folder, newTab: newTab)));
       return;
     }
   }
@@ -53,7 +69,7 @@ Future<void> openTerminal(
   }
   if (!navigator.mounted) return;
   final input = [if (folder != null) 'cd ${shellQuoted(folder)}\n', ?typed].join();
-  unawaited(navigator.push(TerminalPage.route(owner, input: input.isEmpty ? null : input)));
+  unawaited(navigator.push(TerminalPage.route(owner, input: input.isEmpty ? null : input, newTab: newTab)));
 }
 
 /// The phone's own UID 0 terminal, after the high-risk notice; nothing while

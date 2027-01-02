@@ -4349,6 +4349,12 @@ class L10nEn extends L10n {
       'Look at this repository\'s recent commits and uncommitted changes, sum up what is being worked on, and point out any obvious problems.';
 
   @override
+  String get terminalUbuntuEnvironment => 'Ubuntu';
+
+  @override
+  String get terminalUbuntuHint => 'Local Ubuntu environment; requires the engine to be running';
+
+  @override
   String get systemTerminalTitle => 'Android System Shell';
 
   @override

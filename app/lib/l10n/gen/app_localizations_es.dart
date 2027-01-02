@@ -4399,6 +4399,12 @@ class L10nEs extends L10n {
       'Revisa los commits recientes y los cambios sin confirmar de este repositorio, resume en qué se está trabajando y señala los problemas evidentes.';
 
   @override
+  String get terminalUbuntuEnvironment => 'Ubuntu';
+
+  @override
+  String get terminalUbuntuHint => 'Entorno Ubuntu local; requiere iniciar el motor';
+
+  @override
   String get systemTerminalTitle => 'Android System Shell';
 
   @override

@@ -4501,6 +4501,12 @@ class L10nRu extends L10n {
       'Посмотри последние коммиты и незакоммиченные изменения в этом репозитории, кратко опиши, над чем идёт работа, и укажи на явные проблемы.';
 
   @override
+  String get terminalUbuntuEnvironment => 'Ubuntu';
+
+  @override
+  String get terminalUbuntuHint => 'Локальная среда Ubuntu; требуется запущенный движок';
+
+  @override
   String get systemTerminalTitle => 'Android System Shell';
 
   @override

@@ -21,7 +21,6 @@ import '../common/empty_view.dart';
 import '../common/feature_tile.dart';
 import '../common/list_page_row.dart';
 import '../common/pressable.dart';
-import '../common/sheet_navigator.dart';
 import '../common/sheet_title_bar.dart';
 import '../common/side_insets.dart';
 import '../shell/page_frame.dart';
@@ -29,6 +28,8 @@ import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 import '../workspace/text_prompt.dart';
 import 'terminal_keys.dart';
+import 'terminal_environment_picker.dart';
+import 'terminal_open.dart' show openTerminal;
 import 'terminal_screen.dart';
 
 /// The conversation's terminal (a full-screen detail page): the bar with
@@ -38,7 +39,7 @@ import 'terminal_screen.dart';
 /// Leaving the page only disconnects: the terminal keeps running in the engine
 /// and reattaches on return. Only closing a tab ends its process.
 class TerminalPage extends ConsumerStatefulWidget {
-  const TerminalPage({super.key, required this.sessionId, this.input, this.cwd});
+  const TerminalPage({super.key, required this.sessionId, this.input, this.cwd, this.newTab = false});
 
   final String sessionId;
 
@@ -50,21 +51,24 @@ class TerminalPage extends ConsumerStatefulWidget {
   /// own ([hostTerminalOwner]): one already running there is shown instead of
   /// starting another, unless there is [input] to type.
   final String? cwd;
+  final bool newTab;
 
-  static Route<void> route(String sessionId, {String? input, String? cwd}) => MaterialPageRoute<void>(
-    builder: (_) => chat(sessionId, input: input, cwd: cwd),
-  );
+  static Route<void> route(String sessionId, {String? input, String? cwd, bool newTab = false}) =>
+      MaterialPageRoute<void>(
+        builder: (_) => chat(sessionId, input: input, cwd: cwd, newTab: newTab),
+      );
 
   // A chat id and suggested input may come from a Host or a plugin.
-  static Widget chat(String sessionId, {String? input, String? cwd}) => isLocalTerminal(sessionId)
+  static Widget chat(String sessionId, {String? input, String? cwd, bool newTab = false}) => isLocalTerminal(sessionId)
       ? Scaffold(
           appBar: AppBar(),
           body: Center(child: Text(appL10n.terminalOpenFailed)),
         )
-      : TerminalPage(sessionId: sessionId, input: input, cwd: cwd);
+      : TerminalPage(sessionId: sessionId, input: input, cwd: cwd, newTab: newTab);
 
-  static Route<void> systemShell() =>
-      MaterialPageRoute<void>(builder: (_) => const TerminalPage(sessionId: systemTerminalOwner));
+  static Route<void> systemShell({bool newTab = false}) => MaterialPageRoute<void>(
+    builder: (_) => TerminalPage(sessionId: systemTerminalOwner, newTab: newTab),
+  );
 
   /// Side and bottom inset of the card; the top bar's buttons sit on the same
   /// 12 line.
@@ -91,7 +95,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage> {
     _lifecycle = AppLifecycleListener(onResume: () => ref.read(_provider.notifier).reconnectAll());
     final input = widget.input;
     final cwd = widget.cwd;
-    if (input != null || cwd != null) {
+    if (input != null || cwd != null || widget.newTab) {
       ref.read(_provider.notifier).startIn = cwd;
       // Its own terminal: the one the page made because there was none, one
       // already running in the folder asked for (with nothing to type), or a
@@ -110,7 +114,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage> {
           // A restored terminal initially reports connecting, even if a
           // command is already running. Never type a prefill into that tab.
           if (!openingFirst) {
-            final there = input == null
+            final there = input == null && !widget.newTab
                 ? next.tabs.where((t) => t.info?.running == true && t.info?.cwd == cwd).firstOrNull
                 : null;
             own = '';
@@ -153,8 +157,38 @@ class _TerminalPageState extends ConsumerState<TerminalPage> {
 
   // ── Actions ──
 
-  Future<void> _showActions(TerminalTab tab) async {
+  Future<void> _newTerminal({bool chooseShell = false}) async {
+    final system = widget.sessionId == systemTerminalOwner;
+    if (ref.read(operatingSystemProvider) == 'android' && widget.sessionId != rootTerminalOwner) {
+      final choice = await showTerminalEnvironmentPicker(context, ref);
+      if (choice == null || !mounted) return;
+      if (choice == TerminalEnvironmentChoice.android && !system) {
+        unawaited(Navigator.of(context).push(TerminalPage.systemShell(newTab: true)));
+        return;
+      }
+      if (choice == TerminalEnvironmentChoice.host && system) {
+        await openTerminal(context, ref, newTab: true);
+        return;
+      }
+    }
     final workspace = ref.read(_provider.notifier);
+    if (chooseShell && !system) {
+      await showAppSheet<void>(
+        context,
+        builder: (sheet) => _ShellPicker(
+          loadShells: workspace.shells,
+          onPick: (shell) {
+            Navigator.of(sheet).pop();
+            unawaited(workspace.newTerminal(shellPath: shell?.path));
+          },
+        ),
+      );
+      return;
+    }
+    await workspace.newTerminal();
+  }
+
+  Future<void> _showActions(TerminalTab tab) async {
     final current = identical(ref.read(_provider).selected?.terminal, tab.terminal);
     final canInput = current && tab.phase == TerminalPhase.live && tab.writable;
     late Future<Object?> sheetClosed;
@@ -162,26 +196,23 @@ class _TerminalPageState extends ConsumerState<TerminalPage> {
       context,
       isScrollControlled: true,
       onRouteChanged: (route, _) => sheetClosed = route.completed,
-      builder: (sheet) => SheetNavigator(
-        root: (_) => _TabActions(
-          title: tab.title.isEmpty ? appL10n.botsTerminal : tab.title,
-          onKeyboard: canInput ? () => Navigator.of(sheet).pop(_TerminalInputAction.keyboard) : null,
-          onSelect: current ? () => Navigator.of(sheet).pop(_TerminalInputAction.select) : null,
-          onPaste: canInput ? () => Navigator.of(sheet).pop(_TerminalInputAction.paste) : null,
-          onRename: () {
-            Navigator.of(sheet).pop();
-            unawaited(_rename(tab));
-          },
-          loadShells: workspace.shells,
-          onNew: (shell) {
-            Navigator.of(sheet).pop();
-            unawaited(workspace.newTerminal(shellPath: shell?.path));
-          },
-          onClose: () {
-            Navigator.of(sheet).pop();
-            unawaited(_close(tab));
-          },
-        ),
+      builder: (sheet) => _TabActions(
+        title: tab.title.isEmpty ? appL10n.botsTerminal : tab.title,
+        onKeyboard: canInput ? () => Navigator.of(sheet).pop(_TerminalInputAction.keyboard) : null,
+        onSelect: current ? () => Navigator.of(sheet).pop(_TerminalInputAction.select) : null,
+        onPaste: canInput ? () => Navigator.of(sheet).pop(_TerminalInputAction.paste) : null,
+        onRename: () {
+          Navigator.of(sheet).pop();
+          unawaited(_rename(tab));
+        },
+        onNew: () {
+          Navigator.of(sheet).pop();
+          unawaited(_newTerminal(chooseShell: true));
+        },
+        onClose: () {
+          Navigator.of(sheet).pop();
+          unawaited(_close(tab));
+        },
       ),
     );
     if (input == null) return;
@@ -288,7 +319,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage> {
           art: const FeatureTile(FeatureKind.terminal, size: FeatureTile.empty),
           title: l10n.botsTerminalNone,
           actionLabel: l10n.botsTerminalNew,
-          onAction: () => unawaited(workspace.newTerminal()),
+          onAction: () => unawaited(_newTerminal()),
         ),
       );
     } else {
@@ -320,7 +351,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage> {
                   _TopBar(
                     root: root,
                     system: system,
-                    showSystemShell: !system && !root && os == 'android',
+                    onNew: !root && os == 'android' ? () => unawaited(_newTerminal()) : null,
                     subtitle: _directoryName(cwd),
                     onMore: selected == null || revoked ? null : () => unawaited(_showActions(selected)),
                   ),
@@ -330,7 +361,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage> {
                       selectedId: selected?.id,
                       onSelect: workspace.select,
                       onActions: (tab) => unawaited(_showActions(tab)),
-                      onNew: () => unawaited(workspace.newTerminal()),
+                      onNew: () => unawaited(_newTerminal()),
                     ),
                   Expanded(
                     child: Padding(
@@ -374,7 +405,7 @@ class _TopBar extends StatelessWidget {
     required this.onMore,
     required this.root,
     required this.system,
-    required this.showSystemShell,
+    required this.onNew,
   });
 
   final String subtitle;
@@ -383,7 +414,7 @@ class _TopBar extends StatelessWidget {
   /// UID 0 on this phone: named so, with a badge, never mistaken for a Host's.
   final bool root;
   final bool system;
-  final bool showSystemShell;
+  final VoidCallback? onNew;
 
   @override
   Widget build(BuildContext context) {
@@ -402,7 +433,7 @@ class _TopBar extends StatelessWidget {
                 tooltip: l10n.commonBack,
                 onPressed: () => Navigator.of(context).maybePop(),
               ),
-              if (showSystemShell) const SizedBox(width: 44),
+              if (onNew != null) const SizedBox(width: 44),
               const SizedBox(width: 8),
               Expanded(
                 child: Column(
@@ -442,12 +473,12 @@ class _TopBar extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              if (showSystemShell)
+              if (onNew != null)
                 GlassIconButton(
-                  key: const ValueKey('terminal-system-shell'),
-                  icon: AppIcons.phoneLayout,
-                  tooltip: l10n.systemTerminalTitle,
-                  onPressed: () => Navigator.of(context).push(TerminalPage.systemShell()),
+                  key: const ValueKey('terminal-new-environment'),
+                  icon: AppIcons.add,
+                  tooltip: l10n.botsTerminalNew,
+                  onPressed: onNew,
                 ),
               if (onMore == null)
                 const SizedBox(width: 44)
@@ -585,7 +616,6 @@ class _TabActions extends StatelessWidget {
     required this.onPaste,
     required this.onSelect,
     required this.onRename,
-    required this.loadShells,
     required this.onNew,
     required this.onClose,
   });
@@ -595,8 +625,7 @@ class _TabActions extends StatelessWidget {
   final VoidCallback? onPaste;
   final VoidCallback? onSelect;
   final VoidCallback onRename;
-  final Future<List<TerminalShell>> Function() loadShells;
-  final ValueChanged<TerminalShell?> onNew;
+  final VoidCallback onNew;
   final VoidCallback onClose;
 
   static const _margin = EdgeInsets.fromLTRB(SheetTitleBar.inset, 0, SheetTitleBar.inset, 12);
@@ -631,12 +660,7 @@ class _TabActions extends StatelessWidget {
                 if (onSelect != null)
                   ListPageRow(icon: AppIcons.selectText, title: l10n.chatSelectText, chevron: false, onTap: onSelect),
                 ListPageRow(icon: AppIcons.rename, title: l10n.commonRename, chevron: false, onTap: onRename),
-                ListPageRow(
-                  icon: AppIcons.add,
-                  title: l10n.botsTerminalNew,
-                  onTap: () =>
-                      SheetNavigator.of(context).push((_) => _ShellPicker(loadShells: loadShells, onPick: onNew)),
-                ),
+                ListPageRow(icon: AppIcons.add, title: l10n.botsTerminalNew, onTap: onNew),
               ],
             ),
             SheetGroup(
