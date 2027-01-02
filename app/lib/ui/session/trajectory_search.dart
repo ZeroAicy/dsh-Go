@@ -10,8 +10,11 @@ import '../../state/chat_state.dart';
 import '../../state/hosts_state.dart';
 import '../../state/session_modes.dart';
 import '../../state/session_search.dart' show buildSearchSnippet, foldForSearch, searchTerms;
+import '../common/action_capsule.dart';
 import '../common/empty_view.dart';
+import '../common/list_page_row.dart';
 import '../common/search_capsule.dart';
+import '../files/workspace_browser.dart' show WorkspaceCardSliver;
 import '../shell/page_frame.dart';
 import '../theme/app_icons.dart';
 
@@ -113,16 +116,16 @@ class _TrajectorySearchState extends ConsumerState<TrajectorySearch> {
       title: widget.questionsOnly ? l10n.hubSessionQuestionIndex : l10n.hubSessionSearchLoaded,
       showLargeTitle: false,
       actions: [
-        IconButton(
+        GlassIconButton(
           tooltip: material.dateRangePickerHelpText,
-          icon: const Icon(AppIcons.calendar),
+          icon: AppIcons.calendar,
           onPressed: days.isEmpty ? null : () => _pickRange(days.toList()),
         ),
       ],
       slivers: [
         SliverToBoxAdapter(
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
             child: SearchCapsule(
               controller: _query,
               hint: material.searchFieldLabel,
@@ -131,33 +134,33 @@ class _TrajectorySearchState extends ConsumerState<TrajectorySearch> {
             ),
           ),
         ),
-        SliverToBoxAdapter(
-          child: Wrap(
-            alignment: WrapAlignment.center,
-            children: [
-              if (_range case final range?)
-                InputChip(
-                  label: Text(
-                    l10n.viewChartDateRange(material.formatShortDate(range.start), material.formatShortDate(range.end)),
+        if (_range case final range?)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+              child: Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: switch (l10n.viewChartDateRange(
+                  material.formatShortDate(range.start),
+                  material.formatShortDate(range.end),
+                )) {
+                  final label => ActionCapsule(
+                    label: label,
+                    semanticLabel: [l10n.commonClear, label].join(l10n.shellSemanticsSeparator),
+                    trailing: AppIcons.close,
+                    onTap: () => setState(() => _range = null),
                   ),
-                  deleteButtonTooltipMessage: l10n.commonClear,
-                  onDeleted: () => setState(() => _range = null),
-                ),
-              if (more)
-                TextButton(
-                  onPressed: loading ? null : () => ref.read(provider.notifier).loadOlder(),
-                  child: Text(l10n.hubSessionLoadEarlier),
-                ),
-            ],
+                },
+              ),
+            ),
           ),
-        ),
         if (matches.isEmpty)
           SliverToBoxAdapter(
             child: EmptyView(icon: AppIcons.search, title: l10n.hubSessionSearchLoadedEmpty),
           )
         else
-          SliverList.builder(
-            itemCount: matches.length,
+          WorkspaceCardSliver(
+            count: matches.length,
             itemBuilder: (context, i) {
               final (:item, :text, :time, :turn) = matches[i];
               final role = turn != null
@@ -169,16 +172,27 @@ class _TrajectorySearchState extends ConsumerState<TrajectorySearch> {
                 TimeOfDay.fromDateTime(time),
                 alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
               );
-              return ListTile(
-                title: Text(
-                  buildSearchSnippet(text, terms, maxChars: 100),
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                subtitle: Text('$role · ${material.formatShortDate(time)} $when'),
+              return ListPageRow(
+                title: buildSearchSnippet(text, terms, maxChars: 100),
+                titleMaxLines: 3,
+                subtitle: '$role · ${material.formatShortDate(time)} $when',
+                chevron: false,
                 onTap: () => Navigator.pop(context, item),
               );
             },
+          ),
+        // Newest first: what is older continues below, as in 轨迹.
+        if (more)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Center(
+                child: TextButton(
+                  onPressed: loading ? null : () => ref.read(provider.notifier).loadOlder(),
+                  child: Text(l10n.hubSessionLoadEarlier),
+                ),
+              ),
+            ),
           ),
       ],
     );

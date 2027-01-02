@@ -5,7 +5,8 @@
 // ```
 //   设备
 //   书房电脑 ✎  · 192.168.1.8:47120
-//   ╭ 连接手机              ╮   已连接的设备                          3
+//   ╭ 连接手机              ╮   DSH Remote: 同账号的其他电脑    ( 控制 )
+//   │                       │   已连接的设备                          3
 //   │ 用手机版 DSH Go 扫一扫 │   ╭ ▯ 小米 14     Android      ((·)) 局域网  ⊖ ╮
 //   │       [ QR ]          │   │ ▭ 公司电脑    Windows       ☁ 中转     ⊖ │
 //   │ 4:32 后失效    换一个  │   ╰ ▯ iPad        离线 · 3 小时前          ⊖ ╯
@@ -21,14 +22,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
-import '../../state/hosts_state.dart' show HostKind, SshDshMode, SshHostConfig;
-import '../../ui/common/app_dialog.dart';
+import '../../ui/common/confirm_dialog.dart';
 import '../../ui/common/empty_view.dart';
 import '../../ui/common/expand_reveal.dart';
 import '../../ui/common/status_dot.dart';
 import '../../ui/hive/hive_bits.dart' show hiveAgo;
-import '../../ui/remote/host_status.dart' show hostKindIcon;
-import '../../ui/remote/ssh_host_form.dart';
 import '../../ui/shell/page_frame.dart';
 import '../../ui/theme/app_icons.dart';
 import '../../ui/theme/theme.dart';
@@ -41,7 +39,10 @@ import 'remote_account_card.dart';
 import 'ssh_hosts_card.dart';
 
 class DevicesPage extends ConsumerWidget {
-  const DevicesPage({super.key});
+  const DevicesPage({super.key, this.onControlled});
+
+  /// Another computer is the one in use now.
+  final VoidCallback? onControlled;
 
   /// The two panes together never grow wider than this.
   static const width = 1000.0;
@@ -76,6 +77,11 @@ class DevicesPage extends ConsumerWidget {
       relay: gateway?.relay,
       remoteAccount: computer.remoteAccount,
     );
+    // The computers to control come first; signing in is one more way to connect, further down.
+    final account = switch (computer.remoteAccount) {
+      final account? when account.signedIn => RemoteAccountCard(account: account, onControlled: onControlled),
+      _ => null,
+    };
     return AppBackdrop(
       child: Scaffold(
         backgroundColor: Colors.transparent,
@@ -116,7 +122,13 @@ class DevicesPage extends ConsumerWidget {
                       spacing: box.maxWidth >= 860 ? 28 : 20,
                       children: [
                         SizedBox(width: pairWidth, child: pair),
-                        Expanded(child: list),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            spacing: 14,
+                            children: [?account, list],
+                          ),
+                        ),
                       ],
                     )
                   else
@@ -124,6 +136,7 @@ class DevicesPage extends ConsumerWidget {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       spacing: 24,
                       children: [
+                        ?account,
                         Center(
                           child: SizedBox(width: pairWidth, child: pair),
                         ),
@@ -476,37 +489,25 @@ class _PairPane extends ConsumerWidget {
           const SizedBox(height: 18),
           const PairCard(size: DevicesPage.pairWidth - 44),
           const SizedBox(height: 12),
-          DecoratedBox(
+          Row(
             key: const ValueKey('devices-pair-scope'),
-            decoration: ShapeDecoration(
-              color: desktopWell(context),
-              shape: Squircle.border(
-                AppShape.md,
-                side: BorderSide(color: DshSurfaces.of(context).card.hairline, width: 0.5),
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 1.5),
+                child: Icon(scopeIcon, size: 14, color: scopeColor),
               ),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.only(top: 1.5),
-                    child: Icon(scopeIcon, size: 13.5, color: scopeColor),
+              const SizedBox(width: 7),
+              Expanded(
+                child: Text(
+                  scopeText,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: hasRelay ? theme.colorScheme.onSurfaceVariant : colors.textTertiary,
+                    height: 1.4,
                   ),
-                  const SizedBox(width: 7),
-                  Expanded(
-                    child: Text(
-                      scopeText,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: hasRelay ? theme.colorScheme.onSurfaceVariant : colors.textTertiary,
-                        height: 1.4,
-                      ),
-                    ),
-                  ),
-                ],
+                ),
               ),
-            ),
+            ],
           ),
         ],
       ),
@@ -539,6 +540,7 @@ class _DeviceListState extends ConsumerState<_DeviceList> {
         if (a.online != b.online) return a.online ? -1 : 1;
         return (b.lastSeen ?? DateTime(0)).compareTo(a.lastSeen ?? DateTime(0));
       });
+    final account = widget.remoteAccount, signedOut = account != null && !account.signedIn;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -626,21 +628,11 @@ class _DeviceListState extends ConsumerState<_DeviceList> {
               label: l10n.desktopJoin,
               onPressed: () => unawaited(_join(context, ref)),
             ),
-            _DeviceActionButton(
-              key: const ValueKey('devices-add-ssh'),
-              icon: hostKindIcon(HostKind.ssh),
-              label: l10n.remoteAddSshHost,
-              onPressed: () => unawaited(
-                Navigator.of(context).push<SshHostConfig>(
-                  MaterialPageRoute(builder: (_) => const SshHostFormPage(initialDshMode: SshDshMode.none)),
-                ),
-              ),
-            ),
           ],
         ),
         const SizedBox(height: 14),
         const SshHostsCard(),
-        if (widget.relay != null || widget.remoteAccount != null) ...[
+        if (widget.relay != null || signedOut) ...[
           const SizedBox(height: 22),
           Padding(
             padding: const EdgeInsets.only(left: 4),
@@ -652,9 +644,9 @@ class _DeviceListState extends ConsumerState<_DeviceList> {
           const SizedBox(height: 10),
         ],
         if (widget.relay case final relay?) RelayCard(relay: relay),
-        if (widget.remoteAccount case final remoteAccount?) ...[
+        if (signedOut) ...[
           if (widget.relay != null) const SizedBox(height: 14),
-          RemoteAccountCard(account: remoteAccount),
+          RemoteAccountCard(account: account),
         ],
       ],
     );
@@ -763,7 +755,7 @@ class _NoDevices extends StatelessWidget {
 }
 
 class _DeviceActionButton extends StatelessWidget {
-  const _DeviceActionButton({super.key, required this.icon, required this.label, required this.onPressed});
+  const _DeviceActionButton({required this.icon, required this.label, required this.onPressed});
 
   final IconData icon;
   final String label;
@@ -951,22 +943,14 @@ class _DeviceRowState extends ConsumerState<_DeviceRow> {
 
   Future<void> _remove(BuildContext context, WidgetRef ref) async {
     final l10n = context.l10n;
-    final sure = await showAppDialog<bool>(
-      context: context,
-      builder: (dialog) => AlertDialog(
-        title: Text(l10n.desktopRemoveAsk(widget.device.name)),
-        content: Text(l10n.desktopRemoveText),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(dialog, false), child: Text(l10n.commonCancel)),
-          TextButton(
-            style: TextButton.styleFrom(foregroundColor: DshColors.of(dialog).danger),
-            onPressed: () => Navigator.pop(dialog, true),
-            child: Text(l10n.desktopRemove),
-          ),
-        ],
-      ),
+    final sure = await showConfirm(
+      context,
+      title: l10n.desktopRemoveAsk(widget.device.name),
+      body: l10n.desktopRemoveText,
+      action: l10n.desktopRemove,
+      danger: true,
     );
-    if (sure == true) await ref.read(thisComputerProvider.notifier).remove(widget.device.id);
+    if (sure) await ref.read(thisComputerProvider.notifier).remove(widget.device.id);
   }
 
   static String _platformName(String platform) => switch (platform) {

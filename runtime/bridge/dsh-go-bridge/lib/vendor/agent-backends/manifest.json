@@ -6,8 +6,8 @@
   "patch": "runtime/lib/agent-backends.patch",
   "files": {
     "agent-backends.mjs": {
-      "bytes": 1253157,
-      "sha256": "459f26166bb080a6c5254f95f53d82645faeb95fa46b8e2b13b38a020766a2ed"
+      "bytes": 1254029,
+      "sha256": "3c9030abd0654fc8ee58a90cea6b010cf4739023e415d3e80faab05d0670be33"
     }
   }
 }

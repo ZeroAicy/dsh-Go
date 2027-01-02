@@ -125,12 +125,22 @@ class ReplaySource {
 /// A delivered file: its card ([card], [refine] once the picture or first
 /// lines are in) and the file itself.
 final class ArtifactSubject extends ShareSubject {
-  const ArtifactSubject({required this.sessionId, required this.artifact, required this.card, this.refine});
+  const ArtifactSubject({
+    required this.sessionId,
+    required this.artifact,
+    required this.card,
+    this.refine,
+    this.container,
+  });
 
   final String sessionId;
   final Artifact artifact;
   final ShareContent card;
   final Future<ShareContent?>? refine;
+
+  /// The providers of the page it is shared from: they may read the file from elsewhere
+  /// than the current conversation's Host.
+  final ProviderContainer? container;
 }
 
 /// Opens the share panel for [subject], at [scope] (default: the reply when
@@ -143,8 +153,9 @@ Future<void> showSharePanel(
   ConversationFormat? initialFileFormat,
 }) {
   Feel.tick();
-  final replay = switch (subject) {
+  final container = switch (subject) {
     ConversationSubject(:final replay?) => replay.container,
+    ArtifactSubject(:final container) => container,
     _ => null,
   };
   return showAppSheet<void>(
@@ -153,7 +164,7 @@ Future<void> showSharePanel(
     heightFactor: 0.92,
     builder: (_) {
       final panel = SharePanel(subject: subject, scope: scope, initialFileFormat: initialFileFormat);
-      return replay == null ? panel : UncontrolledProviderScope(container: replay, child: panel);
+      return container == null ? panel : UncontrolledProviderScope(container: container, child: panel);
     },
   );
 }

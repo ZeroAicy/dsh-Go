@@ -534,7 +534,6 @@ void main() {
   test('asleep chat stores pending mode without mutating global defaults and applies it on resume', () async {
     const host = HostRef.ssh('pc-asleep');
     final tempDir = await Directory.systemTemp.createTemp('agent_perm_test_');
-    addTearDown(() => tempDir.delete(recursive: true));
 
     SharedPreferences.setMockInitialValues({
       'agent_defaults.ssh.pc-asleep.claude': jsonEncode({'mode': 'default'}),
@@ -542,7 +541,8 @@ void main() {
     });
 
     final cache = AgentTranscriptCache(root: () async => tempDir);
-    addTearDown(cache.flush);
+    // Disposing the chat starts a write; the folder goes once that is done.
+    addTearDown(() => cache.flush().then((_) => tempDir.delete(recursive: true)));
     cache.write('ssh.pc-asleep', 'claude/s-old', [
       {'type': 'session.ready', 'permissionMode': 'default'},
       {'type': 'user.message', 'id': 'u1', 'seq': 1, 'time': 1, 'source': 'user', 'text': 'hello', 'blocks': <Object?>[]},
@@ -618,7 +618,6 @@ void main() {
   test('asleep chat falls back to setMode on resume when an older Host ignores open.mode', () async {
     const host = HostRef.ssh('pc-asleep-old');
     final tempDir = await Directory.systemTemp.createTemp('agent_perm_old_');
-    addTearDown(() => tempDir.delete(recursive: true));
 
     SharedPreferences.setMockInitialValues({
       'agent_defaults.ssh.pc-asleep-old.claude': jsonEncode({'mode': 'default'}),
@@ -626,7 +625,8 @@ void main() {
     });
 
     final cache = AgentTranscriptCache(root: () async => tempDir);
-    addTearDown(cache.flush);
+    // Disposing the chat starts a write; the folder goes once that is done.
+    addTearDown(() => cache.flush().then((_) => tempDir.delete(recursive: true)));
     cache.write('ssh.pc-asleep-old', 'claude/s-old2', [
       {'type': 'session.ready', 'permissionMode': 'default'},
       {'type': 'user.message', 'id': 'u1', 'seq': 1, 'time': 1, 'source': 'user', 'text': 'hi', 'blocks': <Object?>[]},

@@ -81,6 +81,7 @@ class ToolRow extends StatefulWidget {
     this.onOpenSubagent,
     this.card = ToolCardPlacement.inline,
     this.expandByDefault = false,
+    this.showImages = true,
   });
 
   final ToolChatItem item;
@@ -90,6 +91,9 @@ class ToolRow extends StatefulWidget {
   /// 不带卡片的调用不受影响。
   final ToolCardPlacement card;
   final bool expandByDefault;
+
+  /// False where the same pictures already stand in the strip above.
+  final bool showImages;
 
   /// 审批卡上的"本对话都允许"(DSH 原生对话);null 时不显示。
   final ApprovalAllowAll? onAllowAll;
@@ -192,7 +196,7 @@ class _ToolRowState extends State<ToolRow> {
     // the header shows stay the same: keep the header; a tap reaches this build's
     // callback through [_tapHeader].
     if (_header?.heading != heading) _header = _ToolHeader(heading: heading, onTap: _tapHeader);
-    final inlineImages = widget.card == ToolCardPlacement.inline && v.hasInlineImagePreview;
+    final inlineImages = v.hasInlineImagePreview;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -250,10 +254,10 @@ class _ToolRowState extends State<ToolRow> {
             },
           ),
         ),
-        if (inlineImages)
+        if (inlineImages && widget.showImages)
           Padding(
             padding: const EdgeInsets.only(top: 6, bottom: 4),
-            child: ToolImages(view: v, inline: true),
+            child: ToolImages(view: v),
           ),
         if (widget.card == ToolCardPlacement.inline && v.questionReplies.isNotEmpty)
           QuestionReplyCard(replies: v.questionReplies),
@@ -751,7 +755,7 @@ class ToolDetail extends StatelessWidget {
       );
     }
 
-    if (view.hasImages && !imagesShown) {
+    if (showImages && view.hasImages && !imagesShown) {
       sections.add(
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
@@ -857,7 +861,7 @@ class _ToolGroupState extends State<ToolGroup> {
     _ => t.pendingApproval != null,
   };
 
-  ToolRow _row(ToolChatItem tool) => ToolRow(
+  ToolRow _row(ToolChatItem tool, {bool showImages = true}) => ToolRow(
     key: ValueKey(tool.key),
     item: tool,
     onRespond: widget.onRespond,
@@ -866,6 +870,7 @@ class _ToolGroupState extends State<ToolGroup> {
     onAllowForSession: widget.onAllowForSession,
     autoAnswered: widget.autoAnswered,
     onOpenSubagent: widget.onOpenSubagent,
+    showImages: showImages,
   );
 
   @override
@@ -877,7 +882,7 @@ class _ToolGroupState extends State<ToolGroup> {
     final shown = tools.where((tool) => _liveKeys.contains(tool.key) || _active(tool)).toList();
     final summary = summarizeTools(tools);
     final failed = summary.failed;
-    final stripImages = _expanded ? const <ToolImageRef>[] : collectToolImageRefs(tools);
+    final images = collectToolImageRefs(tools);
 
     void toggle() {
       Feel.tick();
@@ -916,7 +921,7 @@ class _ToolGroupState extends State<ToolGroup> {
               ),
             ),
           ),
-          if (stripImages.isNotEmpty) ...[const SizedBox(width: 8), ToolImageStrip(images: stripImages)],
+          if (images.length > 1) ...[const SizedBox(width: 8), ToolImageCount(images.length)],
           const SizedBox(width: 4),
           ExcludeSemantics(child: StreamChevron(open: _expanded)),
         ],
@@ -938,6 +943,14 @@ class _ToolGroupState extends State<ToolGroup> {
             ),
           ),
         ),
+        // 收起时图片都在这一条里;展开后回到各自那一步下面。
+        ExpandReveal(
+          open: !_expanded && images.isNotEmpty,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 6, bottom: 4),
+            child: ToolImageStrip(images: images),
+          ),
+        ),
         // 收起时露在外面的实时行;展开时它们在细线下面,这里随之收起。
         ExpandReveal(
           open: !_expanded && (active.isNotEmpty || (widget.live && shown.isNotEmpty)),
@@ -953,7 +966,7 @@ class _ToolGroupState extends State<ToolGroup> {
                 key: ValueKey(_liveKeys.join('|')),
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 mainAxisSize: MainAxisSize.min,
-                children: [for (final tool in shown) _row(tool)],
+                children: [for (final tool in shown) _row(tool, showImages: false)],
               ),
             ),
           ),

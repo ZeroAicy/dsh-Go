@@ -24,7 +24,7 @@ import '../../state/agent_live_state.dart';
 import '../../state/hosts_state.dart' show activeHostProvider;
 import '../../state/session_search.dart' show folderLabel;
 import '../chat/agent/agent_mark.dart';
-import '../common/app_dialog.dart';
+import '../common/confirm_dialog.dart';
 import '../common/list_page_row.dart';
 import '../features/schedule_editor/schedule_pickers.dart';
 import '../common/status_chip.dart';
@@ -52,18 +52,13 @@ import '../theme/app_icons.dart';
 Future<bool> confirmEndAgentSessions(BuildContext context, {required int count, required bool working}) async {
   if (!working) return true;
   final l10n = context.l10n;
-  final ok = await showAppDialog<bool>(
-    context: context,
-    builder: (dialog) => AlertDialog(
-      title: Text(count == 1 ? l10n.agentLiveEndTitle : l10n.agentLiveEndAllTitle(count)),
-      content: Text(l10n.agentLiveEndBody),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(dialog, false), child: Text(l10n.commonCancel)),
-        FilledButton(onPressed: () => Navigator.pop(dialog, true), child: Text(l10n.agentLiveEnd)),
-      ],
-    ),
+  return showConfirm(
+    context,
+    title: count == 1 ? l10n.agentLiveEndTitle : l10n.agentLiveEndAllTitle(count),
+    body: l10n.agentLiveEndBody,
+    action: l10n.agentLiveEnd,
+    danger: true,
   );
-  return ok ?? false;
 }
 
 /// Ends [sessions], asking first when any is mid-turn, and says so if it failed.
@@ -175,7 +170,8 @@ class _AgentLiveCardState extends ConsumerState<AgentLiveCard> {
                 ),
             ],
           ),
-          FeatureNote(l10n.agentLiveNote),
+          if (ref.watch(agentHostSettingsProvider).value?.idleMinutes != AgentHostSettings.neverIdle)
+            FeatureNote(l10n.agentLiveNote),
         ],
       ),
     );
@@ -193,7 +189,11 @@ class AgentHostLimitsCard extends ConsumerWidget {
     final settings = ref.watch(agentHostSettingsProvider).value;
     if (settings == null) return const SizedBox.shrink();
     final messenger = ScaffoldMessenger.maybeOf(context);
-    String idle(int minutes) => minutes == 0 ? l10n.agentLimitsIdleNow : l10n.agentLimitsIdleMinutes(minutes);
+    String idle(int minutes) => switch (minutes) {
+      0 => l10n.agentLimitsIdleNow,
+      AgentHostSettings.neverIdle => l10n.agentLimitsIdleNever,
+      _ => l10n.agentLimitsIdleMinutes(minutes),
+    };
 
     Future<void> set({int? idleMinutes, int? maxLive}) async {
       Feel.tick();
@@ -218,7 +218,14 @@ class AgentHostLimitsCard extends ConsumerWidget {
                     context,
                     title: l10n.agentLimitsIdle,
                     selected: settings.idleMinutes,
-                    choices: [for (final m in AgentHostSettings.idleChoices) Choice(m, idle(m))],
+                    choices: [
+                      for (final m in AgentHostSettings.idleChoices)
+                        Choice(
+                          m,
+                          idle(m),
+                          subtitle: m == AgentHostSettings.neverIdle ? l10n.agentLimitsIdleNeverHint : null,
+                        ),
+                    ],
                   );
                   if (picked != null && picked != settings.idleMinutes) await set(idleMinutes: picked);
                 },

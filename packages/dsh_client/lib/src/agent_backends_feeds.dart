@@ -50,7 +50,7 @@ class _AgentFeeds {
   }
 
   /// [view] is the Host's answer to `attach` or `open`: all but the events.
-  Future<AgentAttachment> follow(JsonMap view, Duration timeout) {
+  Future<AgentAttachment> follow(JsonMap view) {
     final key = asString(view['key']) ?? '', feed = asString(view['feed']) ?? '';
     final instanceId = asString(view['instanceId']);
     var session = _sessions.remove(key) ?? _recent.remove(key);
@@ -63,7 +63,7 @@ class _AgentFeeds {
     // a subscription that already delivered its previous catch-up.
     if (session._told != null) session.leave();
     _sessions[key] = session;
-    return session.follow(view, timeout);
+    return session.follow(view);
   }
 
   // Only detached histories count towards the cache. An ended instance
@@ -110,6 +110,10 @@ class _SessionFeed {
   int _windowFloor = 0;
   FeedSubscription? _sub;
   Completer<void>? _ready;
+
+  /// Runs while [_ready] waits, from the last entries that came: a long log on
+  /// a slow line is not a Host that has gone quiet.
+  Timer? _stalled;
 
   /// Where the Host's feed stood when it first answered on this link.
   int? _aim;
@@ -197,7 +201,7 @@ class _SessionFeed {
   }
 
   /// Completes once everything up to the Host's answer is here.
-  Future<AgentAttachment> follow(JsonMap view, Duration timeout) async {
+  Future<AgentAttachment> follow(JsonMap view) async {
     if (_copy.epoch.isEmpty && instanceId != null) _seedWindow(view);
     final ready = _ready ??= Completer<void>()..future.ignore();
     _sub ??= _node.subscribe(
@@ -207,18 +211,7 @@ class _SessionFeed {
       onGone: _gone,
     );
     _settle();
-    await ready.future.timeout(
-      timeout,
-      onTimeout: () {
-        // A new attach must send a new subscription, even on the same link.
-        const error = DshTransportException('agent session timed out');
-        if (identical(_ready, ready) && !ready.isCompleted) {
-          ready.completeError(error);
-          leave();
-        }
-        throw error;
-      },
-    );
+    await ready.future;
     if (ended) throw _notLive;
     if (!identical(_ready, ready)) throw const DshClosedException('agent attachment detached');
     return _attachment(view);
@@ -238,6 +231,7 @@ class _SessionFeed {
   }
 
   void leave() {
+    _stalled?.cancel();
     if (_ready case final ready? when !ready.isCompleted) {
       ready.completeError(const DshClosedException('agent attachment detached'));
     }
@@ -287,7 +281,14 @@ class _SessionFeed {
 
   void _settle() {
     final aim = _aim, ready = _ready;
-    if (aim != null && _copy.head >= aim && ready != null && !ready.isCompleted) ready.complete();
+    if (ready == null || ready.isCompleted) return;
+    _stalled?.cancel();
+    if (aim != null && _copy.head >= aim) return ready.complete();
+    _stalled = Timer(const Duration(seconds: 30), () {
+      ready.completeError(const DshTransportException('agent session timed out'));
+      // A new attach must send a new subscription, even on the same link.
+      leave();
+    });
   }
 
   void _gone() {

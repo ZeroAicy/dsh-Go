@@ -7,8 +7,8 @@
   "agentApiKeyCodexHint": "OpenAI 官方，或兼容 Responses 接口的服务",
   "agentApiKeyUseGemini": "用 Gemini API Key",
   "agentApiKeyGeminiHint": "在 Google AI Studio 创建的 Key",
-  "agentApiKeyGeminiHelper": "在 Google AI Studio 创建；只保存在主机上，保存后不会再显示",
-  "agentApiKeyNewChatsOnly": "换了以后，新开的对话才会用；已经开着的对话不变。",
+  "agentApiKeyGeminiHelper": "在 Google AI Studio 创建，只保存在主机上",
+  "agentApiKeyNewChatsOnly": "新开的对话生效，已打开的不变",
   "agentApiKeySwitched": "之后新开的对话会用 {name} 的 API Key",
   "@agentApiKeySwitched": {
     "placeholders": {
@@ -33,7 +33,7 @@
       }
     }
   },
-  "agentApiKeyRemoveBody": "主机上保存的 Key 会一起删掉，已经开着的对话不受影响。",
+  "agentApiKeyRemoveBody": "主机上保存的 Key 会一起删除。",
   "agentApiKeyProvider": "服务",
   "agentApiKeyOfficial": "官方",
   "agentApiKeyCustom": "自定义",

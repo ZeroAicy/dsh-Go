@@ -417,7 +417,8 @@ CodexCompactionSettings? _codexCompaction(Object? json) {
   return (enabled: enabled, compactAt: compactAt, stopAt: stopAt, forceStop: forceStop, autoResume: autoResume, tokenLimit: tokenLimit);
 }
 
-/// Session limits and preferences saved on this Host.
+/// How long the Host keeps an idle session nobody watches before ending it
+/// (0: at once, [neverIdle]: not for idling), and how many may be live together.
 class AgentHostSettings {
   const AgentHostSettings({
     required this.idleMinutes,
@@ -438,7 +439,12 @@ class AgentHostSettings {
     );
   }
 
-  static const idleChoices = [0, 5, 10, 30, 60];
+  /// A year. A plain number of minutes, so a Host downgraded below this choice
+  /// still reads its saved file as "keep", where a null or -1 would end every
+  /// idle session at once.
+  static const neverIdle = 525600;
+
+  static const idleChoices = [0, 5, 10, 30, 60, neverIdle];
 
   final int idleMinutes;
   final int maxLive;
@@ -1167,12 +1173,17 @@ class AgentChannel {
       linked = await (_linked ??= _link());
       checkCurrent();
     }
-    // Older clients require strictly decreasing feed positions and cannot
-    // carry a backend cursor. Hosts expose source history only on opt-in.
-    final reply = await request(op, linked ? {...args, 'feed': true, 'historyTurns': 30, 'sourceHistory': true} : args);
+    // Older clients cannot carry a backend cursor. Source history is opt-in.
+    final reply = await request(
+      op,
+      linked ? {...args, 'feed': true, 'historyTurns': 30, 'sourceHistory': true} : args,
+      // A linked attach starts nothing and leaves the log to the feed; an open
+      // launches the agent, and an older Host answers with the whole log.
+      timeout: linked && op == 'attach' ? const Duration(seconds: 30) : const Duration(seconds: 90),
+    );
     checkCurrent();
     if (!linked) return AgentAttachment.fromJson(reply);
-    return _feeds.follow(asMapOrEmpty(reply), const Duration(seconds: 90));
+    return _feeds.follow(asMapOrEmpty(reply));
   }
 
   Future<bool> _link() async {
@@ -1181,7 +1192,8 @@ class AgentChannel {
       if (_remote case final remote?) {
         ok = await remote.link(_feeds);
       } else {
-        final host = asString(asMap(await request('link', {'node': _feeds.node.id}))?['node']);
+        final reply = await request('link', {'node': _feeds.node.id}, timeout: const Duration(seconds: 30));
+        final host = asString(asMap(reply)?['node']);
         if (host == null) {
           ok = false;
         } else {
@@ -1487,6 +1499,29 @@ class AgentChannel {
   /// Choices learned on this Host, independent of a particular session.
   Future<AgentSessionCapabilities> modelMenu(String backend) async =>
       AgentSessionCapabilities.fromJson(await request('model-menu', {'backend': backend}));
+
+  /// As [modelMenu], but the Host asks the agent when it remembers nothing, or with [refresh] in any
+  /// case. [backend] may be `<agent>@<host>`, a device linked to this Host. Null: that device is away,
+  /// or it or this Host is too old to ask. An agent that could not be asked throws
+  /// `agent-backends/login-required`, `not-installed`, `model-list-timeout` or `model-list-failed`.
+  Future<AgentSessionCapabilities?> discoverModelMenu(String backend, {bool refresh = false, String lang = 'zh'}) async {
+    final Object? reply;
+    try {
+      // The Host gives up by itself after at most 50 seconds, within the default timeout.
+      reply = await request('model-menu', {
+        'backend': backend,
+        'discover': true,
+        if (refresh) 'refresh': true,
+        'lang': lang,
+      });
+    } on DshRemoteException catch (error) {
+      const cannot = {'agent-backends/unknown-op', 'agent-backends/unsupported', 'agent-backends/device-away'};
+      if (cannot.contains(error.code)) return null;
+      rethrow;
+    }
+    // An older Host ignores the flags and answers {} at once; a newer one always names every list.
+    return asMapOrEmpty(reply).isEmpty ? null : AgentSessionCapabilities.fromJson(reply);
+  }
 
   Future<AgentSessionCapabilities> sessionCapabilities(String key, {bool refreshModels = false}) async =>
       AgentSessionCapabilities.fromJson(

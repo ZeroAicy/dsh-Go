@@ -7,8 +7,8 @@
   "agentApiKeyCodexHint": "OpenAI, or a service compatible with the Responses API",
   "agentApiKeyUseGemini": "Use a Gemini API key",
   "agentApiKeyGeminiHint": "A key created in Google AI Studio",
-  "agentApiKeyGeminiHelper": "Created in Google AI Studio; kept only on the host and not shown again",
-  "agentApiKeyNewChatsOnly": "Changes apply to new chats; chats already open keep theirs.",
+  "agentApiKeyGeminiHelper": "Create one in Google AI Studio; kept on the host only",
+  "agentApiKeyNewChatsOnly": "Applies to new chats; open ones stay the same",
   "agentApiKeySwitched": "New chats will use the {name} API key",
   "@agentApiKeySwitched": {
     "placeholders": {
@@ -33,7 +33,7 @@
       }
     }
   },
-  "agentApiKeyRemoveBody": "The key saved on the Host is deleted too. Chats already open aren't affected.",
+  "agentApiKeyRemoveBody": "The key saved on the host is deleted too.",
   "agentApiKeyProvider": "Provider",
   "agentApiKeyOfficial": "Official",
   "agentApiKeyCustom": "Custom",

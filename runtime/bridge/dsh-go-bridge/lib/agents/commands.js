@@ -4,9 +4,11 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { BadAnswer } from './asks.js';
 import { AgentError } from './hub.js';
+import { MADE_WINDOW } from './room-files.js';
 
 const MAX_MESSAGE = 4 * 1024 * 1024;
 const HISTORY_TURNS = 30;
+const NEVER_IDLE = 525_600; // a year of minutes: AgentHostSettings.neverIdle in the app
 const requestedTurns = n => Number.isSafeInteger(n) && n > 0 ? Math.min(HISTORY_TURNS, n) : undefined;
 const TARGET_KINDS = new Set(['create', 'resume']);
 const PLACEMENTS = new Set(['turn', 'steer', 'followup', 'now']);
@@ -211,6 +213,15 @@ export function createAgentCommands(hub, {
       const room = str(message.room, 64), task = str(message.task, 64), path = str(message.path, 4096);
       if (!room || !task || !path) throw bad('room, task and path are required');
       return fitting(message, await hub.rooms.made({ room, task, path, allowMetadata: message.allowMetadata === true }), 'too-large', 'file');
+    },
+    // A window of such a file, of any size, or of what the page at `path` loads from its folder (`asset`).
+    async 'room-made-read'(message) {
+      const room = str(message.room, 64), task = str(message.task, 64), path = str(message.path, 4096), asset = str(message.asset), { offset, length } = message;
+      if (!room || !task || !path) throw bad('room, task and path are required');
+      if (message.asset !== undefined && asset === undefined) throw bad('asset must be a path');
+      if (!Number.isSafeInteger(offset) || offset < 0) throw bad('offset must be a non-negative integer');
+      if (!Number.isSafeInteger(length) || length < 0 || length > MADE_WINDOW) throw bad(`length must be an integer from 0 to ${MADE_WINDOW}`);
+      return fitting(message, await hub.rooms.madeRead({ room, task, path, asset, offset, length }), 'too-large', 'file');
     },
     async 'room-earlier'(message) {
       return hub.rooms.earlier({ room: str(message.room, 64), epoch: message.epoch, before: message.before });
@@ -442,7 +453,7 @@ export function createAgentCommands(hub, {
     },
     settings(message) {
       const { idleMinutes, maxLive, scanWsl, codexCompaction } = message;
-      if (idleMinutes !== undefined && ![0, 5, 10, 30, 60].includes(idleMinutes)) throw bad('idleMinutes must be 0, 5, 10, 30 or 60');
+      if (idleMinutes !== undefined && ![0, 5, 10, 30, 60, NEVER_IDLE].includes(idleMinutes)) throw bad(`idleMinutes must be 0, 5, 10, 30, 60 or ${NEVER_IDLE}`);
       if (maxLive !== undefined && (!Number.isInteger(maxLive) || maxLive < 1 || maxLive > 16)) throw bad('maxLive must be an integer from 1 to 16');
       if (scanWsl !== undefined && typeof scanWsl !== 'boolean') throw bad('scanWsl must be a boolean');
       return hub.settings({ idleMinutes, maxLive, scanWsl, codexCompaction });
@@ -542,7 +553,8 @@ export function createAgentCommands(hub, {
     async 'model-menu'(message) {
       const backend = str(message.backend, 128);
       if (!backend) throw bad('backend is required');
-      return hub.modelMenu(backend);
+      if (message.discover !== true) return hub.modelMenu(backend);
+      return hub.discoverMenu(backend, { refresh: message.refresh === true, locale: message.lang });
     },
     async capabilities(message) {
       return hub.capabilities(str(message.key, 1024) ?? '', { refreshModels: message.refreshModels === true });

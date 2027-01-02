@@ -11,10 +11,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../state/attachments.dart';
+import '../chat/widgets/attachments.dart' show openDraftFile, openImageViewer;
+import '../chat/widgets/open_file.dart' show openHeldFile;
+import '../chat/widgets/picture_flight.dart' show PictureSpot;
 import '../chat/widgets/plus_panel.dart' show AttachSource, pickChatAttachments;
 import '../common/app_sheet.dart';
 import '../common/expand_reveal.dart';
 import '../common/pressable.dart';
+import '../settings/settings_widgets.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 
@@ -75,17 +79,26 @@ class HiveAttachKey extends ConsumerWidget {
       builder: (context) => Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          ListTile(
-            leading: const Icon(AppIcons.image),
-            title: Text(l10n.hiveFilesPictures),
-            onTap: () => Navigator.of(context).pop(true),
+          SheetHeader(l10n.hiveFilesAdd),
+          SheetGroup(
+            children: [
+              SettingsTile(
+                icon: AppIcons.image,
+                tinted: false,
+                title: l10n.hiveFilesPictures,
+                chevron: false,
+                onTap: () => Navigator.of(context).pop(true),
+              ),
+              SettingsTile(
+                icon: AppIcons.file,
+                tinted: false,
+                title: l10n.hiveFilesFiles,
+                chevron: false,
+                onTap: () => Navigator.of(context).pop(false),
+              ),
+            ],
           ),
-          ListTile(
-            leading: const Icon(AppIcons.file),
-            title: Text(l10n.hiveFilesFiles),
-            onTap: () => Navigator.of(context).pop(false),
-          ),
-          const SizedBox(height: 8),
+          SizedBox(height: 10 + MediaQuery.viewPaddingOf(context).bottom),
         ],
       ),
     );
@@ -156,7 +169,24 @@ class HiveFileTray extends StatelessWidget {
             key: ValueKey(file.id),
             clipBehavior: Clip.none,
             children: [
-              _Tile(name: file.name, size: file.size, image: file.isImage ? file.bytes : null),
+              Pressable(
+                onTap: () => unawaited(
+                  file.isImage
+                      ? openImageViewer(
+                          context,
+                          MemoryImage(file.bytes),
+                          heroTag: 'draft-${file.id}',
+                          name: file.name,
+                          shown: _Tile.picture(context, file.bytes),
+                        )
+                      : openDraftFile(context, file),
+                ),
+                semanticLabel: file.name,
+                child: PictureSpot(
+                  tag: file.isImage ? 'draft-${file.id}' : null,
+                  child: _Tile(name: file.name, size: file.size, image: file.isImage ? file.bytes : null),
+                ),
+              ),
               Positioned(
                 top: -6,
                 right: -6,
@@ -194,6 +224,10 @@ class _Tile extends StatelessWidget {
   final Uint8List? image;
   final double height;
 
+  /// What a tile [height] tall shows of a picture.
+  static ImageProvider picture(BuildContext context, Uint8List bytes, [double height = 58]) =>
+      ResizeImage(MemoryImage(bytes), height: (height * MediaQuery.devicePixelRatioOf(context)).round());
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context), scheme = theme.colorScheme;
@@ -201,13 +235,12 @@ class _Tile extends StatelessWidget {
     if (image case final bytes?) {
       return ClipRSuperellipse(
         borderRadius: AppShape.radiusSm,
-        child: Image.memory(
-          bytes,
+        child: Image(
+          image: picture(context, bytes, height),
           width: height,
           height: height,
           fit: BoxFit.cover,
           gaplessPlayback: true,
-          cacheHeight: (height * MediaQuery.devicePixelRatioOf(context)).round(),
         ),
       );
     }
@@ -279,23 +312,26 @@ class HiveSaidFiles extends ConsumerWidget {
             switch (ref.watch(_roomFileProvider((watch!, room, file.id)))) {
               AsyncData(:final value) => Pressable(
                 onTap: () => unawaited(
-                  showDialog<void>(
-                    context: context,
-                    builder: (context) => GestureDetector(
-                      onTap: () => Navigator.of(context).pop(),
-                      child: InteractiveViewer(child: Center(child: Image.memory(value))),
-                    ),
+                  openImageViewer(
+                    context,
+                    MemoryImage(value),
+                    heroTag: (context, file.id),
+                    shown: MemoryImage(value),
+                    name: file.name,
                   ),
                 ),
                 semanticLabel: file.name,
                 child: ClipRSuperellipse(
                   borderRadius: AppShape.radiusSm,
-                  child: Image.memory(
-                    value,
-                    width: 132,
-                    height: 132 * ((file.height ?? 1) / (file.width ?? 1)).clamp(0.5, 1.4),
-                    fit: BoxFit.cover,
-                    gaplessPlayback: true,
+                  child: PictureSpot(
+                    tag: (context, file.id),
+                    child: Image.memory(
+                      value,
+                      width: 132,
+                      height: 132 * ((file.height ?? 1) / (file.width ?? 1)).clamp(0.5, 1.4),
+                      fit: BoxFit.cover,
+                      gaplessPlayback: true,
+                    ),
                   ),
                 ),
               ),
@@ -312,7 +348,19 @@ class HiveSaidFiles extends ConsumerWidget {
               ),
             }
           else
-            _Tile(name: file.name, size: file.size, height: 46),
+            Pressable(
+              onTap: () => unawaited(
+                openHeldFile(
+                  context,
+                  id: '$room-${file.id}',
+                  name: file.name,
+                  bytes: file.size,
+                  load: () => watch!.roomFile(room, file.id),
+                ),
+              ),
+              semanticLabel: file.name,
+              child: _Tile(name: file.name, size: file.size, height: 46),
+            ),
       ],
     );
   }

@@ -26,6 +26,7 @@ import 'widgets/approval_card.dart';
 import 'widgets/artifact_card.dart';
 import 'widgets/assistant_message.dart';
 import 'widgets/attachments.dart' show HeldPicture, SentAttachments;
+import 'widgets/open_file.dart' show openSessionFile;
 import 'widgets/change_card.dart';
 import 'widgets/command_row.dart';
 import 'widgets/message_stamp.dart';
@@ -351,6 +352,10 @@ class _AgentChatListState extends ConsumerState<AgentChatList> {
     final session = ref.read(agentChatProvider).session?.key ?? '';
     return SentAttachments.held(
       files: [for (final path in files) FileAttachment(name: path.split(RegExp(r'[\\/]')).last)],
+      onOpenFile: switch (widget.workspace) {
+        final workspace? => (index) => openSessionFile(context, workspace.id, files[index]),
+        null => null,
+      },
       <HeldPicture>[
         for (final image in images)
           (
@@ -374,9 +379,23 @@ class _AgentChatListState extends ConsumerState<AgentChatList> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         child,
-        if (images.isNotEmpty) ...[const SizedBox(height: 8), AgentImageStrip(images: images)],
+        if (images.isNotEmpty) ...[const SizedBox(height: 8), AgentImageStrip(images: images, ofTurn: () => _turnImages(key))],
       ],
     );
+  }
+
+  /// What the agent's steps and replies brought between the two prompts around row [key].
+  List<AgentImage> _turnImages(String key) {
+    final items = widget.items;
+    final at = items.indexWhere((item) => item.key == key);
+    final start = items.lastIndexWhere((item) => item is UserChatItem, at) + 1;
+    final end = items.indexWhere((item) => item is UserChatItem, at);
+    final seen = <String>{};
+    return [
+      for (final item in items.sublist(start, end < 0 ? items.length : end))
+        for (final image in widget.transcript!.imagesOf(item.key))
+          if (seen.add(image.id)) image,
+    ];
   }
 
   Widget _footnote(TurnTrace trace) => Consumer(
